@@ -5,7 +5,12 @@ declare(strict_types=1);
 namespace AptosV2\Steps\Sell;
 
 use App\Models\User;
+use App\Services\SendraBoundlessPayRampService;
+use App\Services\SendraBoundlessPayWebhookService;
 use App\Services\SendraCentiivRampService;
+use App\Services\SendraKoraRampService;
+use AptosV2\Support\KoraCorridorCatalog;
+use AptosV2\Support\PayoutRailResolver;
 use App\Services\SendraOfframpBridge;
 use App\Services\SendraOneClickService;
 use App\Services\WhatsAppService;
@@ -13,6 +18,13 @@ use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Steps\Kyc\Gate as KycGate;
+use AptosV2\Support\AptosAddress;
+use AptosV2\Support\AptosPasskeyUrls;
+use AptosV2\Support\ArcAddress;
+use AptosV2\Support\ArcGasFee;
+use AptosV2\Support\ArcPasskeyUrls;
+use AptosV2\Support\StellarAddress;
+use AptosV2\Support\StellarPasskeyUrls;
 use AptosV2\Support\V2PinConfirmUrls;
 
 /**
@@ -38,6 +50,32 @@ final class ExecutionService
         $userRow = $ctx->user;
         $sellCtx = $this->stateToSellCtx($ctx);
         $chain = strtolower((string) ($sellCtx['wallet_chain'] ?? 'aptos'));
+
+        // BoundlessPay XOF: MoMo destination is not a Nigerian bank — skip Centiiv verify / crypto pin.
+        if (SendraBoundlessPayWebhookService::isBoundlessPayXofRail($sellCtx)
+            || (strtoupper((string) ($sellCtx['fiat'] ?? '')) === 'XOF' && SendraBoundlessPayRampService::isXofRail())
+        ) {
+            $sellCtx['account_number'] = $accountNumber;
+            $sellCtx['preset_account'] = $accountNumber;
+            $sellCtx['bank_name'] = $bankNameGuess !== '' ? $bankNameGuess : (string) ($sellCtx['bank_name'] ?? 'MoMo');
+            $sellCtx['preset_bank_guess'] = $sellCtx['bank_name'];
+            $sellCtx['account_name'] = (string) ($sellCtx['account_name'] ?? 'MoMo User');
+            if (empty($sellCtx['receive_ngn_display']) && empty($sellCtx['boundlesspay_ngn_amount'])) {
+                $this->whatsapp->sendMessage($from, '⏳ Getting a rate…');
+                $agg = new SendraCentiivRampService();
+                if (!$this->quoteService->applyDirectQuote($from, $userRow, $sellCtx, $agg)) {
+                    return StepResult::stay(['action' => 'sell_quote_failed']);
+                }
+            }
+
+            return $this->queueBoundlessPayVaFunding($from, $userRow, $sellCtx);
+        }
+
+        if ($chain !== 'stellar' && $chain !== 'arc' && \App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+            $this->whatsapp->sendMessage($from, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+            return StepResult::complete(['action' => 'sell_aptos_oneclick_paused']);
+        }
 
         if ($chain !== 'stellar' && !\App\Services\SendraAptosRamp::usesDayaForAptos()) {
             if ($missing = Guard::completeIfOneclickMissing($ctx, $this->whatsapp)) {
@@ -82,6 +120,12 @@ final class ExecutionService
             return $this->queueDayaPin($from, $userRow, $sellCtx);
         }
 
+        if (\App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+            $this->whatsapp->sendMessage($from, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+            return StepResult::complete(['action' => 'sell_aptos_oneclick_paused']);
+        }
+
         return $this->queueOneClickPin($from, $userRow, $sellCtx);
     }
 
@@ -92,13 +136,29 @@ final class ExecutionService
      */
     public function finalizeSendNairaAfterSizing(StepContext $ctx, array $sellCtx): StepResult
     {
+        $from = $ctx->from;
+        if (PayoutRailResolver::isKoraRail($sellCtx)) {
+            return $this->finalizeKoraMomoPayout($ctx, $sellCtx);
+        }
+        if (SendraBoundlessPayWebhookService::isBoundlessPayXofRail($sellCtx)
+            || (strtoupper((string) ($sellCtx['fiat'] ?? '')) === 'XOF' && SendraBoundlessPayRampService::isXofRail())
+        ) {
+            return $this->finalizeBoundlessPayXofVaFunding($ctx, $sellCtx);
+        }
+
+        $sendChain = strtolower((string) ($sellCtx['wallet_chain'] ?? 'aptos'));
+        if ($sendChain !== 'stellar' && $sendChain !== 'arc' && \App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+            $this->whatsapp->sendMessage($ctx->from, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+            return StepResult::complete(['action' => 'sell_aptos_oneclick_paused']);
+        }
+
         if (!\App\Services\SendraAptosRamp::usesDayaForAptos()) {
             if ($missing = Guard::completeIfOneclickMissing($ctx, $this->whatsapp)) {
                 return $missing;
             }
         }
 
-        $from = $ctx->from;
         $account = trim((string) ($sellCtx['preset_account'] ?? ''));
         $bankGuess = trim((string) ($sellCtx['preset_bank_guess'] ?? ''));
         if ($account === '' || $bankGuess === '') {
@@ -137,7 +197,645 @@ final class ExecutionService
             return $this->queueDayaPin($from, $ctx->user, $sellCtx);
         }
 
+        if (\App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+            $this->whatsapp->sendMessage($from, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+            return StepResult::complete(['action' => 'sell_aptos_oneclick_paused']);
+        }
+
         return $this->queueOneClickPin($from, $ctx->user, $sellCtx);
+    }
+
+    /**
+     * Kora MoMo: quote dest fiat, then queue crypto→NGN (Centiiv) with payout_rail=kora.
+     * After Centiiv settles NGN to Sendra pool, webhook converts on Kora + disburses MoMo.
+     *
+     * @param array<string, mixed> $sellCtx
+     */
+    public function finalizeKoraMomoPayout(StepContext $ctx, array $sellCtx): StepResult
+    {
+        $from = $ctx->from;
+        $userRow = $ctx->user;
+        $sellCtx['payout_rail'] = PayoutRailResolver::RAIL_KORA;
+        $sellCtx['funding_rail'] = 'kora_wallet';
+
+        $isBank = strtolower((string) ($sellCtx['kora_payout_type'] ?? '')) === 'bank_account';
+
+        $acct = trim((string) ($sellCtx['account_number'] ?? $sellCtx['preset_account'] ?? ''));
+        if ($acct === '') {
+            $this->whatsapp->sendMessage(
+                $from,
+                $isBank
+                    ? '❌ Bank account missing. Type *cancel* and try again.'
+                    : '❌ MoMo number missing. Type *cancel* and try again.'
+            );
+
+            return StepResult::stay(['action' => 'sell_kora_momo_missing']);
+        }
+        $sellCtx['account_number'] = $acct;
+        $sellCtx['preset_account'] = $acct;
+        if (trim((string) ($sellCtx['account_name'] ?? '')) === '') {
+            $sellCtx['account_name'] = $isBank ? 'Bank User' : 'MoMo User';
+        }
+
+        $country = strtoupper((string) ($sellCtx['dest_country'] ?? $sellCtx['xof_country'] ?? ''));
+        if ($country === '' && !$isBank) {
+            $country = (string) (KoraCorridorCatalog::countryCodeFromPhone($acct) ?? '');
+        }
+        $destCcy = strtoupper((string) ($sellCtx['kora_dest_currency'] ?? $sellCtx['fiat'] ?? ''));
+        if ($isBank) {
+            if ($country === '' && $destCcy !== '') {
+                $country = (string) (\AptosV2\Support\KoraBankCatalog::countryFromCurrency($destCcy) ?? '');
+            }
+            if ($destCcy === '' || $destCcy === 'NGN') {
+                $destCcy = (string) (\AptosV2\Support\KoraBankCatalog::currencyForCountry($country) ?? 'ZAR');
+            }
+        } elseif ($destCcy === '' || $destCcy === 'NGN') {
+            $meta = $country !== '' ? KoraCorridorCatalog::countryMeta($country) : null;
+            $destCcy = (string) ($meta['currency'] ?? 'GHS');
+        }
+        $sellCtx['dest_country'] = $country;
+        $sellCtx['xof_country'] = $country;
+        $sellCtx['fiat'] = $destCcy;
+        $sellCtx['kora_dest_currency'] = $destCcy;
+
+        if ($isBank) {
+            $sellCtx['kora_payout_type'] = 'bank_account';
+            $bankCode = trim((string) ($sellCtx['kora_bank_code'] ?? $sellCtx['bank_code'] ?? ''));
+            if ($bankCode === '') {
+                $this->whatsapp->sendMessage($from, '❌ Bank missing. Type *cancel* and include the bank name.');
+
+                return StepResult::stay(['action' => 'sell_kora_bank_missing']);
+            }
+            $sellCtx['kora_bank_code'] = $bankCode;
+            $sellCtx['bank_code'] = $bankCode;
+            $sellCtx['kora_operator_slug'] = '';
+        } else {
+            $bankCode = strtoupper((string) ($sellCtx['bank_code'] ?? ''));
+            $slug = trim((string) ($sellCtx['kora_operator_slug'] ?? ''));
+            if ($slug === '' && $bankCode !== '' && $country !== '') {
+                $slug = (string) (KoraCorridorCatalog::operatorSlug($country, $bankCode) ?? '');
+            }
+            if ($slug === '') {
+                $this->whatsapp->sendMessage($from, '❌ MoMo network missing. Type *cancel* and pick the network again.');
+
+                return StepResult::stay(['action' => 'sell_kora_network_missing']);
+            }
+            $sellCtx['kora_operator_slug'] = $slug;
+        }
+
+        $cryptoAmount = (float) ($sellCtx['crypto_amount'] ?? 0);
+        $targetDest = (float) ($sellCtx['target_receive_ngn'] ?? 0);
+
+        $this->whatsapp->sendMessage($from, '⏳ Getting a rate…');
+
+        if ($cryptoAmount >= 0.01) {
+            // Crypto-first: indicative NGN from USDC, then Kora dest preview.
+            $indicativeNgn = SendraBoundlessPayRampService::indicativeUsdcToNgn($cryptoAmount);
+            if ($indicativeNgn === null || $indicativeNgn < 100) {
+                $agg = new SendraCentiivRampService();
+                if (!$this->quoteService->applyDirectQuote($from, $userRow, $sellCtx, $agg)) {
+                    return StepResult::stay(['action' => 'sell_kora_quote_failed']);
+                }
+                $indicativeNgn = (float) ($sellCtx['sendra_quoted_receive_ngn'] ?? 0);
+                // applyDirectQuote for non-XOF sets receive as NGN-ish; if fiat was GHS it may have failed.
+            }
+            if ($indicativeNgn < 100) {
+                // Force a Centiiv USDC→NGN quote by temporarily setting fiat=NGN.
+                $tmp = $sellCtx;
+                $tmp['fiat'] = 'NGN';
+                $agg = new SendraCentiivRampService();
+                if (!$this->quoteService->applyDirectQuote($from, $userRow, $tmp, $agg)) {
+                    return StepResult::stay(['action' => 'sell_kora_quote_failed']);
+                }
+                $indicativeNgn = (float) ($tmp['sendra_quoted_receive_ngn'] ?? 0);
+                $sellCtx['rate_display'] = $tmp['rate_display'] ?? null;
+                $sellCtx['fee_hint'] = $tmp['fee_hint'] ?? null;
+            }
+            $koraQ = SendraKoraRampService::quoteNgnToDest($destCcy, $indicativeNgn);
+            if (empty($koraQ['success'])) {
+                $err = (string) ($koraQ['error'] ?? 'Kora rate failed');
+                $label = $isBank ? ($destCcy . ' bank') : 'MoMo';
+                $this->whatsapp->sendMessage($from, "❌ Could not price this {$label} payout right now.\n\n{$err}");
+
+                return StepResult::stay(['action' => 'sell_kora_rate_failed']);
+            }
+            $sellCtx['kora_ngn_amount'] = (float) ($koraQ['ngn_amount'] ?? $indicativeNgn);
+            $sellCtx['kora_dest_amount'] = (float) ($koraQ['dest_amount'] ?? 0);
+            $sellCtx['kora_rate'] = (float) ($koraQ['rate'] ?? 0);
+            $sellCtx['kora_rate_reference'] = (string) ($koraQ['rate_reference'] ?? '');
+            $sellCtx['sendra_quoted_receive_ngn'] = $sellCtx['kora_dest_amount'];
+            $sellCtx['receive_ngn_display'] = number_format((float) $sellCtx['kora_dest_amount'], $isBank ? 2 : 0, '.', ',');
+            $sellCtx['sendra_requested_ngn'] = (string) round((float) $sellCtx['kora_ngn_amount'], 2);
+            $sellCtx['sendra_intermediary_payout'] = '1';
+        } else {
+            if ($targetDest < 0.5) {
+                $this->whatsapp->sendMessage($from, '⚠️ Amount missing. Type *cancel* and try again.');
+
+                return StepResult::stay(['action' => 'sell_kora_amount_missing']);
+            }
+            $sized = SendraKoraRampService::estimateNgnForDestPayout($destCcy, $targetDest);
+            if (empty($sized['success'])) {
+                $err = (string) ($sized['error'] ?? 'Kora rate failed');
+                $label = $isBank ? ($destCcy . ' bank') : 'MoMo';
+                $this->whatsapp->sendMessage($from, "❌ Could not price this {$label} payout right now.\n\n{$err}");
+
+                return StepResult::stay(['action' => 'sell_kora_rate_failed']);
+            }
+            $sellCtx['kora_ngn_amount'] = (float) ($sized['ngn_amount'] ?? 0);
+            $sellCtx['kora_dest_amount'] = (float) ($sized['dest_amount'] ?? $targetDest);
+            $sellCtx['kora_rate'] = (float) ($sized['rate'] ?? 0);
+            $sellCtx['kora_rate_reference'] = (string) ($sized['rate_reference'] ?? '');
+            $sellCtx['sendra_quoted_receive_ngn'] = $sellCtx['kora_dest_amount'];
+            $sellCtx['receive_ngn_display'] = number_format((float) $sellCtx['kora_dest_amount'], $isBank ? 2 : 0, '.', ',');
+            $sellCtx['sendra_requested_ngn'] = (string) round((float) $sellCtx['kora_ngn_amount'], 2);
+            $sellCtx['sendra_intermediary_payout'] = '1';
+
+            // Need crypto sizing if not already sized.
+            if ($cryptoAmount < 0.01) {
+                $this->whatsapp->sendMessage(
+                    $from,
+                    $isBank
+                        ? "Tap *USDT* or *USDC* to fund this {$destCcy} payout from your Sendra wallet."
+                        : 'Tap *USDT* or *USDC* to fund this MoMo payout from your Sendra wallet.'
+                );
+
+                return StepResult::transition('sell', 'asset', array_merge($sellCtx, [
+                    'target_receive_ngn' => $targetDest,
+                ]), ['action' => 'sell_kora_need_asset']);
+            }
+        }
+
+        $sym = KoraCorridorCatalog::currencySymbol($destCcy);
+        if (empty($sellCtx['rate_display']) && (float) ($sellCtx['kora_dest_amount'] ?? 0) > 0 && $cryptoAmount > 0) {
+            $sellCtx['rate_display'] = $sym . number_format((float) $sellCtx['kora_dest_amount'] / $cryptoAmount, 2, '.', ',')
+                . ' / ' . strtoupper((string) ($sellCtx['asset'] ?? 'USDC'));
+        }
+
+        $kycNgn = (float) ($sellCtx['kora_ngn_amount'] ?? 0);
+        if ($kycNgn > 0) {
+            $resume = array_merge($sellCtx, ['flow' => 'sell', 'step' => 'network']);
+            if ($kycBlock = KycGate::blockIfNeeded($ctx, $kycNgn, $resume)) {
+                return $kycBlock;
+            }
+        }
+
+        // MoMo is not a Nigerian bank — skip Centiiv name enquiry; queue crypto pin.
+        $chain = strtolower((string) ($sellCtx['wallet_chain'] ?? 'aptos'));
+        if ($chain === 'arc') {
+            return $this->queueArcPin($from, $userRow, $sellCtx);
+        }
+        if ($chain === 'stellar') {
+            return $this->queueStellarPin($from, $userRow, $sellCtx);
+        }
+        if (\App\Services\SendraAptosRamp::usesDayaForAptos()) {
+            return $this->queueDayaPin($from, $userRow, $sellCtx);
+        }
+        if (\App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+            $this->whatsapp->sendMessage($from, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+            return StepResult::complete(['action' => 'sell_aptos_oneclick_paused']);
+        }
+        if ($missing = Guard::completeIfOneclickMissing($ctx, $this->whatsapp)) {
+            return $missing;
+        }
+
+        return $this->queueOneClickPin($from, $userRow, $sellCtx);
+    }
+
+    /**
+     * Kora MoMo (fiat-first): Centiiv NGN VA → webhook → Centiiv funds Kora reserved → convert+MoMo.
+     *
+     * @param array<string, mixed> $sellCtx
+     */
+    public function finalizeKoraCentiivVaFunding(StepContext $ctx, array $sellCtx): StepResult
+    {
+        $from = $ctx->from;
+        $userRow = $ctx->user;
+        $sellCtx['payout_rail'] = PayoutRailResolver::RAIL_KORA;
+        $sellCtx['funding_rail'] = 'centiiv_va';
+
+        $isBank = strtolower((string) ($sellCtx['kora_payout_type'] ?? '')) === 'bank_account';
+
+        $acct = trim((string) ($sellCtx['account_number'] ?? $sellCtx['preset_account'] ?? ''));
+        if ($acct === '') {
+            $this->whatsapp->sendMessage(
+                $from,
+                $isBank
+                    ? '❌ Bank account missing. Type *cancel* and try again.'
+                    : '❌ MoMo number missing. Type *cancel* and try again.'
+            );
+
+            return StepResult::stay(['action' => 'sell_kora_va_momo_missing']);
+        }
+        $sellCtx['account_number'] = $acct;
+        $sellCtx['preset_account'] = $acct;
+        if (trim((string) ($sellCtx['account_name'] ?? '')) === '') {
+            $sellCtx['account_name'] = $isBank ? 'Bank User' : 'MoMo User';
+        }
+
+        $country = strtoupper((string) ($sellCtx['dest_country'] ?? $sellCtx['xof_country'] ?? ''));
+        if ($country === '' && !$isBank) {
+            $country = (string) (KoraCorridorCatalog::countryCodeFromPhone($acct) ?? '');
+        }
+        $destCcy = strtoupper((string) ($sellCtx['kora_dest_currency'] ?? $sellCtx['fiat'] ?? ''));
+        if ($isBank) {
+            if ($country === '' && $destCcy !== '') {
+                $country = (string) (\AptosV2\Support\KoraBankCatalog::countryFromCurrency($destCcy) ?? '');
+            }
+            if ($destCcy === '' || $destCcy === 'NGN') {
+                $destCcy = (string) (\AptosV2\Support\KoraBankCatalog::currencyForCountry($country) ?? 'ZAR');
+            }
+        } elseif ($destCcy === '' || $destCcy === 'NGN') {
+            $meta = $country !== '' ? KoraCorridorCatalog::countryMeta($country) : null;
+            $destCcy = (string) ($meta['currency'] ?? 'GHS');
+        }
+        $sellCtx['dest_country'] = $country;
+        $sellCtx['xof_country'] = $country;
+        $sellCtx['fiat'] = $destCcy;
+        $sellCtx['kora_dest_currency'] = $destCcy;
+
+        if ($isBank) {
+            $sellCtx['kora_payout_type'] = 'bank_account';
+            $bankCode = trim((string) ($sellCtx['kora_bank_code'] ?? $sellCtx['bank_code'] ?? ''));
+            if ($bankCode === '') {
+                $this->whatsapp->sendMessage($from, '❌ Bank missing. Type *cancel* and include the bank name.');
+
+                return StepResult::stay(['action' => 'sell_kora_va_bank_missing']);
+            }
+            $sellCtx['kora_bank_code'] = $bankCode;
+            $sellCtx['bank_code'] = $bankCode;
+            $sellCtx['kora_operator_slug'] = '';
+        } else {
+            $bankCode = strtoupper((string) ($sellCtx['bank_code'] ?? ''));
+            $slug = trim((string) ($sellCtx['kora_operator_slug'] ?? ''));
+            if ($slug === '' && $bankCode !== '' && $country !== '') {
+                $slug = (string) (KoraCorridorCatalog::operatorSlug($country, $bankCode) ?? '');
+            }
+            if ($slug === '') {
+                $this->whatsapp->sendMessage($from, '❌ MoMo network missing. Type *cancel* and pick the network again.');
+
+                return StepResult::stay(['action' => 'sell_kora_va_network_missing']);
+            }
+            $sellCtx['kora_operator_slug'] = $slug;
+        }
+
+        $targetDest = (float) ($sellCtx['target_receive_ngn'] ?? $sellCtx['kora_dest_amount'] ?? 0);
+        if ($targetDest < 0.5) {
+            $this->whatsapp->sendMessage($from, '⚠️ Amount missing. Type *cancel* and try again.');
+
+            return StepResult::stay(['action' => 'sell_kora_va_amount_missing']);
+        }
+
+        $this->whatsapp->sendMessage($from, '⏳ Getting a rate…');
+        $quote = SendraKoraRampService::buildUserPayQuote(
+            $destCcy,
+            $targetDest,
+            $isBank ? 'bank_account' : 'mobile_money'
+        );
+        if (empty($quote['success'])) {
+            $err = (string) ($quote['error'] ?? 'Kora rate failed');
+            $label = $isBank ? ($destCcy . ' bank') : 'MoMo';
+            $this->whatsapp->sendMessage($from, "❌ Could not price this {$label} payout right now.\n\n{$err}");
+
+            return StepResult::stay(['action' => 'sell_kora_va_quote_failed']);
+        }
+
+        $sellCtx['kora_ngn_amount'] = (float) ($quote['ngn_on_kora'] ?? 0);
+        $sellCtx['kora_transfer_ngn'] = (float) ($quote['transfer_to_kora_ngn'] ?? 0);
+        $sellCtx['kora_dest_amount'] = $targetDest;
+        $sellCtx['kora_dest_gross'] = (float) ($quote['dest_gross'] ?? $targetDest);
+        $sellCtx['kora_rate'] = (float) ($quote['rate'] ?? 0);
+        $sellCtx['kora_rate_reference'] = (string) ($quote['rate_reference'] ?? '');
+        $sellCtx['centiiv_va_pay_ngn'] = (float) ($quote['user_pay_ngn'] ?? 0);
+        $sellCtx['kora_deposit_fee_ngn'] = (float) ($quote['deposit_fee_ngn'] ?? 0);
+        $sellCtx['kora_sendra_fee_ngn'] = (float) ($quote['sendra_fee_ngn'] ?? 0);
+        $sellCtx['kora_centiiv_disburse_fee_ngn'] = (float) ($quote['centiiv_disburse_fee_ngn'] ?? 0);
+        $sellCtx['sendra_quoted_receive_ngn'] = $targetDest;
+        $sellCtx['receive_ngn_display'] = number_format($targetDest, $isBank ? 2 : 0, '.', ',');
+        $sellCtx['sendra_requested_ngn'] = (string) round((float) $sellCtx['kora_ngn_amount'], 2);
+        $sellCtx['sendra_intermediary_payout'] = '1';
+
+        $kycNgn = (float) ($sellCtx['centiiv_va_pay_ngn'] ?? 0);
+        if ($kycNgn > 0) {
+            $resume = array_merge($sellCtx, ['flow' => 'sell', 'step' => $isBank ? 'receiver_name' : 'network']);
+            if ($kycBlock = KycGate::blockIfNeeded($ctx, $kycNgn, $resume)) {
+                return $kycBlock;
+            }
+        }
+
+        return $this->queueKoraCentiivVaFunding($from, $userRow, $sellCtx);
+    }
+
+    /**
+     * @param array<string, mixed> $userRow
+     * @param array<string, mixed> $ctx
+     */
+    private function queueKoraCentiivVaFunding(string $from, array $userRow, array $ctx): StepResult
+    {
+        $payNgn = (float) ($ctx['centiiv_va_pay_ngn'] ?? 0);
+        $destAmt = (float) ($ctx['kora_dest_amount'] ?? $ctx['target_receive_ngn'] ?? 0);
+        $destCcy = strtoupper((string) ($ctx['kora_dest_currency'] ?? $ctx['fiat'] ?? 'GHS'));
+        $isBank = strtolower((string) ($ctx['kora_payout_type'] ?? '')) === 'bank_account';
+        $name = (string) ($ctx['account_name'] ?? ($isBank ? 'Bank User' : 'MoMo User'));
+        $acct = (string) ($ctx['account_number'] ?? $ctx['preset_account'] ?? '');
+        $bankDisplay = (string) ($ctx['bank_name'] ?? $ctx['preset_bank_guess'] ?? ($isBank ? 'Bank' : 'MoMo'));
+
+        if ($payNgn < 100 || $acct === '') {
+            $this->whatsapp->sendMessage(
+                $from,
+                $isBank
+                    ? "❌ Could not open Naira funding for this {$destCcy} payout. Type *sell* to try again."
+                    : '❌ Could not open Naira funding for this MoMo payout. Type *sell* to try again.'
+            );
+
+            return StepResult::complete(['action' => 'sell_kora_va_invalid']);
+        }
+
+        $sellCtx = $this->sellCtxSnapshot($ctx);
+        $pendingId = $this->pendingTx->create([
+            'user_phone' => $from,
+            'tx_type' => 'offramp_kora_centiiv_va',
+            'amount' => (string) round($payNgn, 2),
+            'currency' => 'NGN',
+            'recipient_address' => $acct,
+            'human_description' => json_encode(array_merge([
+                'kind' => 'kora_centiiv_va_funding',
+                'aptos_v2' => true,
+                'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
+                'fiat' => $destCcy,
+                'funding_rail' => 'centiiv_va',
+                'payout_rail' => 'kora',
+                'account_name' => $name,
+                'account_number' => $acct,
+                'bank_name' => $bankDisplay,
+                'bank_code' => (string) ($ctx['bank_code'] ?? ''),
+                'dest_country' => (string) ($ctx['dest_country'] ?? $ctx['xof_country'] ?? ''),
+                'xof_country' => (string) ($ctx['xof_country'] ?? $ctx['dest_country'] ?? ''),
+                'target_receive_ngn' => $destAmt,
+                'receive_ngn_display' => $ctx['receive_ngn_display'] ?? null,
+                'sendra_quoted_receive_ngn' => $destAmt,
+                'centiiv_va_pay_ngn' => $payNgn,
+                'kora_transfer_ngn' => (float) ($ctx['kora_transfer_ngn'] ?? 0),
+                'kora_deposit_fee_ngn' => (float) ($ctx['kora_deposit_fee_ngn'] ?? 0),
+                'kora_sendra_fee_ngn' => (float) ($ctx['kora_sendra_fee_ngn'] ?? 0),
+                'kora_centiiv_disburse_fee_ngn' => (float) ($ctx['kora_centiiv_disburse_fee_ngn'] ?? 0),
+                'awaiting_centiiv_va_deposit' => true,
+                'sell_ctx' => $sellCtx,
+            ], $this->koraPendingFields(array_merge($ctx, ['funding_rail' => 'centiiv_va']))), JSON_UNESCAPED_UNICODE),
+            'expires_at' => date('Y-m-d H:i:s', time() + 60 * 60),
+        ]);
+        $this->userModel->setPendingTransaction($from, $pendingId);
+
+        $created = SendraKoraRampService::createCentiivVaFundingOrder($from, $payNgn, [
+            'sendra_pending_id' => $pendingId,
+            'payout_rail' => 'kora',
+            'funding_rail' => 'centiiv_va',
+            'account_name' => $name,
+            'account_number' => $acct,
+            'bank_code' => (string) ($ctx['bank_code'] ?? ''),
+            'kora_operator_slug' => (string) ($ctx['kora_operator_slug'] ?? ''),
+            'kora_payout_type' => $isBank ? 'bank_account' : 'mobile_money',
+            'kora_bank_code' => (string) ($ctx['kora_bank_code'] ?? $ctx['bank_code'] ?? ''),
+            'kora_dest_currency' => $destCcy,
+            'kora_dest_amount' => $destAmt,
+            'kora_ngn_amount' => (float) ($ctx['kora_ngn_amount'] ?? 0),
+            'kora_transfer_ngn' => (float) ($ctx['kora_transfer_ngn'] ?? 0),
+            'dest_country' => (string) ($ctx['dest_country'] ?? ''),
+        ]);
+
+        if (empty($created['success'])) {
+            $err = (string) ($created['error'] ?? 'VA create failed');
+            error_log("Kora Centiiv VA create failed wa={$from} pending={$pendingId}: {$err}");
+            $this->pendingTx->mergeMeta($pendingId, ['centiiv_va_error' => $err]);
+            $this->whatsapp->sendMessage(
+                $from,
+                "❌ Could not open a Naira virtual account for this payout.\n\n{$err}\n\nTry again shortly or contact support@usesendra.com"
+            );
+
+            return StepResult::complete(['action' => 'sell_kora_va_checkout_failed', 'pending_id' => $pendingId]);
+        }
+
+        $orderId = (string) ($created['centiiv_order_id'] ?? '');
+        $bank = is_array($created['bank'] ?? null) ? $created['bank'] : null;
+        $this->pendingTx->mergeMeta($pendingId, array_merge([
+            'centiiv_order_id' => $orderId,
+            'centiiv_va_pay_ngn' => $payNgn,
+            'awaiting_centiiv_va_deposit' => true,
+            'virtual_bank' => $bank,
+        ], is_array($created['meta'] ?? null) ? $created['meta'] : []));
+
+        $sym = KoraCorridorCatalog::currencySymbol($destCcy);
+        $payFmt = number_format($payNgn, 2, '.', ',');
+        $destFmt = number_format($destAmt, $isBank ? 2 : 0, '.', ',');
+        $destLabel = $isBank ? "{$bankDisplay} `{$acct}`" : "MoMo `{$acct}`";
+        $title = $isBank ? "{$destCcy} bank funding order opened" : 'MoMo funding order opened';
+        if (!is_array($bank) || trim((string) ($bank['account_number'] ?? '')) === '') {
+            $this->whatsapp->sendMessage(
+                $from,
+                "✅ *{$title}*\n\n"
+                . "Order `{$orderId}`\n"
+                . "Transfer *exactly ₦{$payFmt}* when bank details arrive.\n"
+                . "After payment clears, we'll send *≈ {$sym}{$destFmt}* to {$destLabel}.\n\n"
+                . 'Type *cancel* to abort (unpaid sessions expire).'
+            );
+
+            return StepResult::complete([
+                'action' => 'sell_kora_va_opened_no_bank',
+                'pending_id' => $pendingId,
+                'centiiv_order_id' => $orderId,
+            ]);
+        }
+
+        $bankName = self::userFacingFundingBankName((string) ($bank['bank_name'] ?? ''));
+        $acctName = trim((string) ($bank['account_name'] ?? ''));
+        if ($acctName === '' || stripos($acctName, 'centiiv') !== false) {
+            $acctName = 'UseSendra LTD';
+        }
+        $fundTitle = $isBank ? "Fund {$destCcy} bank payout" : 'Fund MoMo payout';
+        $msg = "✅ *{$fundTitle}*\n\n"
+            . "Transfer *exactly ₦{$payFmt}* to this Sendra account:\n\n"
+            . "Bank: *{$bankName}*\n"
+            . 'Account: `' . (string) ($bank['account_number'] ?? '—') . "`\n"
+            . "Name: *{$acctName}*\n\n"
+            . "After payment clears, we'll send *≈ {$sym}{$destFmt}* to {$destLabel}"
+            . ($bankDisplay !== '' && !$isBank ? " (*{$bankDisplay}*)" : '') . ".\n\n"
+            . 'Type *cancel* to abort (unpaid sessions expire).';
+        $this->whatsapp->sendMessage($from, $msg);
+
+        return StepResult::complete([
+            'action' => 'sell_kora_va_funding_opened',
+            'pending_id' => $pendingId,
+            'centiiv_order_id' => $orderId,
+        ]);
+    }
+
+    /**
+     * BoundlessPay XOF MoMo: open temporary NGN VA checkout (direct funding, no Centiiv).
+     *
+     * @param array<string, mixed> $sellCtx
+     */
+    public function finalizeBoundlessPayXofVaFunding(StepContext $ctx, array $sellCtx): StepResult
+    {
+        $from = $ctx->from;
+        $userRow = $ctx->user;
+        $sellCtx['payout_rail'] = 'boundlesspay';
+        $sellCtx['funding_rail'] = 'boundlesspay_va';
+        $sellCtx['fiat'] = 'XOF';
+
+        if (empty($sellCtx['boundlesspay_ngn_amount']) || (float) $sellCtx['boundlesspay_ngn_amount'] < 100) {
+            $this->whatsapp->sendMessage($from, '⏳ Getting a rate…');
+            $agg = new SendraCentiivRampService();
+            if (!$this->quoteService->applyDirectQuote($from, $userRow, $sellCtx, $agg)) {
+                return StepResult::stay(['action' => 'sell_bp_quote_failed']);
+            }
+        }
+
+        $acct = trim((string) ($sellCtx['account_number'] ?? $sellCtx['preset_account'] ?? ''));
+        if ($acct === '') {
+            $this->whatsapp->sendMessage($from, '❌ MoMo number missing. Type *cancel* and try again.');
+
+            return StepResult::stay(['action' => 'sell_bp_momo_missing']);
+        }
+        $sellCtx['account_number'] = $acct;
+        if (trim((string) ($sellCtx['account_name'] ?? '')) === '') {
+            $sellCtx['account_name'] = 'MoMo User';
+        }
+
+        $kycNgn = (float) ($sellCtx['boundlesspay_ngn_amount'] ?? 0);
+        if ($kycNgn > 0) {
+            $resume = array_merge($sellCtx, ['flow' => 'sell', 'step' => 'network']);
+            if ($kycBlock = KycGate::blockIfNeeded($ctx, $kycNgn, $resume)) {
+                return $kycBlock;
+            }
+        }
+
+        return $this->queueBoundlessPayVaFunding($from, $userRow, $sellCtx);
+    }
+
+    /**
+     * @param array<string, mixed> $userRow
+     * @param array<string, mixed> $ctx
+     */
+    private function queueBoundlessPayVaFunding(string $from, array $userRow, array $ctx): StepResult
+    {
+        $ngn = (float) ($ctx['boundlesspay_ngn_amount'] ?? 0);
+        $xof = (float) ($ctx['boundlesspay_xof_amount'] ?? $ctx['sendra_quoted_receive_ngn'] ?? 0);
+        $name = (string) ($ctx['account_name'] ?? 'MoMo User');
+        $acct = (string) ($ctx['account_number'] ?? $ctx['preset_account'] ?? '');
+        $bankDisplay = (string) ($ctx['bank_name'] ?? $ctx['preset_bank_guess'] ?? 'MoMo');
+        $country = strtoupper((string) ($ctx['xof_country'] ?? ''));
+
+        if ($ngn < 100 || $acct === '') {
+            $this->whatsapp->sendMessage($from, '❌ Could not open Naira funding for this MoMo payout. Type *sell* to try again.');
+
+            return StepResult::complete(['action' => 'sell_bp_va_invalid']);
+        }
+
+        $sellCtx = $this->sellCtxSnapshot($ctx);
+        // VA funding is NGN-denominated; crypto_amount is often '' on fiat-first XOF flows.
+        $amountStr = trim((string) ($ctx['crypto_amount'] ?? ''));
+        if ($amountStr === '' || (float) $amountStr <= 0) {
+            $amountStr = (string) round($ngn, 2);
+        }
+        $currency = strtoupper(trim((string) ($ctx['asset'] ?? '')));
+        if ($currency === '') {
+            $currency = 'NGN';
+        }
+        $pendingId = $this->pendingTx->create([
+            'user_phone' => $from,
+            'tx_type' => 'offramp_boundlesspay_xof',
+            'amount' => $amountStr,
+            'currency' => $currency,
+            'recipient_address' => $acct,
+            'human_description' => json_encode(array_merge([
+                'kind' => 'boundlesspay_xof_va_funding',
+                'aptos_v2' => true,
+                'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
+                'fiat' => 'XOF',
+                'funding_rail' => 'boundlesspay_va',
+                'payout_rail' => 'boundlesspay',
+                'account_name' => $name,
+                'account_number' => $acct,
+                'bank_name' => $bankDisplay,
+                'bank_code' => (string) ($ctx['bank_code'] ?? ''),
+                'xof_country' => $country,
+                'target_receive_ngn' => (float) ($ctx['target_receive_ngn'] ?? 0),
+                'receive_ngn_display' => $ctx['receive_ngn_display'] ?? null,
+                'sendra_quoted_receive_ngn' => $xof,
+                'sell_ctx' => $sellCtx,
+                'awaiting_boundlesspay_deposit' => true,
+            ], $this->boundlessPayPendingFields($ctx)), JSON_UNESCAPED_UNICODE),
+            'expires_at' => date('Y-m-d H:i:s', time() + 60 * 60),
+        ]);
+        $this->userModel->setPendingTransaction($from, $pendingId);
+
+        $legal = trim((string) ($userRow['kyc_full_name'] ?? ''));
+        $checkoutRef = 'SENDRA-XOF-' . substr($pendingId, 0, 10);
+        $checkout = SendraBoundlessPayRampService::createBankTransferCheckout(
+            $ngn,
+            $checkoutRef,
+            [
+                'sendra_pending_id' => $pendingId,
+                'payout_rail' => 'boundlesspay',
+                'xof_country' => $country,
+                'momo' => $acct,
+            ],
+            array_filter([
+                'name' => $legal !== '' ? $legal : null,
+                'phone' => $from !== '' ? (str_starts_with($from, '+') ? $from : '+' . ltrim($from, '+')) : null,
+                'email' => null,
+            ]),
+            60
+        );
+
+        if (empty($checkout['success'])) {
+            $err = (string) ($checkout['error'] ?? 'checkout failed');
+            error_log("BoundlessPay VA checkout failed wa={$from} pending={$pendingId}: {$err}");
+            $this->pendingTx->mergeMeta($pendingId, ['boundlesspay_checkout_error' => $err]);
+            $this->whatsapp->sendMessage(
+                $from,
+                "❌ Could not open a Naira virtual account for this payout.\n\n{$err}\n\nTry again shortly or contact support@usesendra.com"
+            );
+
+            return StepResult::complete(['action' => 'sell_bp_va_checkout_failed', 'pending_id' => $pendingId]);
+        }
+
+        $this->pendingTx->mergeMeta($pendingId, [
+            'boundlesspay_checkout_id' => (string) ($checkout['checkout_id'] ?? ''),
+            'boundlesspay_checkout_reference' => $checkoutRef,
+            'boundlesspay_va_account_number' => (string) ($checkout['account_number'] ?? ''),
+            'boundlesspay_va_account_name' => (string) ($checkout['account_name'] ?? ''),
+            'boundlesspay_va_bank_name' => (string) ($checkout['bank_name'] ?? ''),
+            'boundlesspay_va_expires_at' => (string) ($checkout['expires_at'] ?? ''),
+            'boundlesspay_checkout_url' => (string) ($checkout['checkout_url'] ?? ''),
+            'boundlesspay_ngn_amount' => $ngn,
+            'boundlesspay_xof_amount' => $xof,
+            'awaiting_boundlesspay_deposit' => true,
+        ]);
+
+        $payNgn = number_format($ngn, 2, '.', ',');
+        $xofFmt = number_format($xof, 0, '.', ',');
+        $bankName = self::userFacingFundingBankName((string) ($checkout['bank_name'] ?? ''));
+        $acctName = trim((string) ($checkout['account_name'] ?? ''));
+        if ($acctName === '' || stripos($acctName, 'boundless') !== false) {
+            $acctName = 'UseSendra LTD';
+        }
+        $msg = "✅ *Fund MoMo payout*\n\n"
+            . "Transfer *exactly ₦{$payNgn}* to this Sendra account:\n\n"
+            . "Bank: *{$bankName}*\n"
+            . "Account: `" . (string) ($checkout['account_number'] ?? '—') . "`\n"
+            . "Name: *{$acctName}*\n\n"
+            . "After payment clears, we'll send *≈ {$xofFmt} XOF* to MoMo `{$acct}`"
+            . ($bankDisplay !== '' ? " (*{$bankDisplay}*)" : '') . ".\n\n"
+            . "Type *cancel* to abort (unpaid sessions expire).";
+        $this->whatsapp->sendMessage($from, $msg);
+
+        return StepResult::complete([
+            'action' => 'sell_bp_va_funding_opened',
+            'pending_id' => $pendingId,
+            'checkout_id' => (string) ($checkout['checkout_id'] ?? ''),
+        ]);
     }
 
     /**
@@ -155,7 +853,8 @@ final class ExecutionService
         $originUsdt = trim((string) ($_ENV['SENDRA_ONECLICK_APTOS_USDT_ASSET_ID'] ?? getenv('SENDRA_ONECLICK_APTOS_USDT_ASSET_ID') ?: 'nep141:aptos-88cb7619440a914fe6400149a12b443c3ac21d59.omft.near'));
         $originUsdc = trim((string) ($_ENV['SENDRA_ONECLICK_APTOS_USDC_ASSET_ID'] ?? getenv('SENDRA_ONECLICK_APTOS_USDC_ASSET_ID') ?: 'nep141:aptos-34ee497f210c5a511e8d5b53bc56d75b63612bb5.omft.near'));
 
-        $refundAptos = trim((string) ($userRow['aptos_address'] ?? ''));
+        $usePasskey = AptosPasskeyUrls::shouldUsePasskeyForAptos($userRow);
+        $refundAptos = (string) (AptosAddress::activeFromUser($userRow) ?? '');
         if ($refundAptos === '') {
             $this->whatsapp->sendMessage($from, '❌ Missing Aptos address on your account. Contact support.');
 
@@ -221,9 +920,10 @@ final class ExecutionService
             'amount' => $amountStr,
             'currency' => $asset,
             'recipient_address' => $refundAptos,
-            'human_description' => json_encode([
+            'human_description' => json_encode(array_merge([
                 'kind' => 'oneclick_centiiv_offramp',
                 'aptos_v2' => true,
+                'chain' => 'aptos',
                 'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
                 'centiiv_order_deferred' => true,
                 'oneclick_correlation_id_dry' => $parsedDry['correlation_id'],
@@ -237,20 +937,32 @@ final class ExecutionService
                 'account_name' => $name,
                 'account_number' => $acct,
                 'bank_name' => $ctx['bank_name'] ?? '',
+                'bank_code' => $ctx['bank_code'] ?? '',
                 'sell_ctx' => $this->sellCtxSnapshot($ctx),
                 'need_oneclick_poll' => false,
-            ], JSON_UNESCAPED_UNICODE),
+                'needs_aptos_passkey_sign' => $usePasskey,
+                'aptos_passkey_sign_kind' => $usePasskey ? 'offramp' : null,
+                'aptos_sender_address' => $refundAptos,
+            ], $this->boundlessPayPendingFields($ctx), $this->koraPendingFields($ctx)), JSON_UNESCAPED_UNICODE),
             'expires_at' => date('Y-m-d H:i:s', time() + 30 * 60),
         ]);
 
         $this->userModel->setPendingTransaction($from, $pendingId);
 
+        $body = $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset);
+        if ($usePasskey) {
+            error_log("Sendra sell v2: 1Click off-ramp passkey queued wa={$from} asset={$asset} amount={$amountStr}");
+
+            return $this->sendAptosPasskeyConfirmPrompt(
+                $from,
+                $pendingId,
+                $body,
+                'sell_passkey_queued_oneclick'
+            );
+        }
+
         error_log("Sendra sell v2: 1Click off-ramp PIN queued wa={$from} asset={$asset} amount={$amountStr}");
-        $this->sendPinConfirmPrompt(
-            $from,
-            $pendingId,
-            $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset)
-        );
+        $this->sendPinConfirmPrompt($from, $pendingId, $body);
 
         return StepResult::complete([
             'action' => 'sell_pin_queued_oneclick',
@@ -269,36 +981,68 @@ final class ExecutionService
         $name = (string) ($ctx['account_name'] ?? '');
         $acct = (string) ($ctx['account_number'] ?? '');
         $bankDisplay = (string) ($ctx['bank_name'] ?? '');
+        $usePasskey = StellarPasskeyUrls::shouldUsePasskeyForStellar($userRow);
+        $senderAddr = (string) (StellarAddress::activeFromUser($userRow) ?? '');
+        $sellCtx = $this->sellCtxSnapshot($ctx);
+        $usePool = SendraCentiivRampService::isExactNgnIntermediarySell([], $sellCtx);
+        $target = (float) ($ctx['target_receive_ngn'] ?? 0);
 
         $pendingId = $this->pendingTx->create([
             'user_phone' => $from,
             'tx_type' => 'offramp_stellar_centiiv',
             'amount' => $amountStr,
             'currency' => $asset,
-            'recipient_address' => (string) ($userRow['stellar_address'] ?? ''),
-            'human_description' => json_encode([
+            'recipient_address' => $senderAddr,
+            'human_description' => json_encode(array_merge([
                 'kind' => 'stellar_centiiv_offramp',
                 'aptos_v2' => true,
                 'chain' => 'stellar',
                 'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
                 'fiat' => $ctx['fiat'] ?? 'NGN',
-                'target_receive_ngn' => (float) ($ctx['target_receive_ngn'] ?? 0),
+                'target_receive_ngn' => $target,
                 'receive_ngn_display' => $ctx['receive_ngn_display'] ?? null,
                 'sendra_quoted_receive_ngn' => (float) ($ctx['sendra_quoted_receive_ngn'] ?? 0),
+                'sendra_intermediary_payout' => ($usePool || in_array((string) ($sellCtx['payout_rail'] ?? ''), ['boundlesspay', 'kora', 'korapay'], true)) ? '1' : '0',
+                'sendra_requested_ngn' => $usePool
+                    ? (string) round($target, 2)
+                    : (string) ($sellCtx['kora_ngn_amount'] ?? $sellCtx['boundlesspay_ngn_amount'] ?? $sellCtx['sendra_requested_ngn'] ?? ''),
                 'account_name' => $name,
                 'account_number' => $acct,
                 'bank_name' => $bankDisplay,
-                'sell_ctx' => $this->sellCtxSnapshot($ctx),
-            ], JSON_UNESCAPED_UNICODE),
+                'bank_code' => $ctx['bank_code'] ?? '',
+                'sell_ctx' => $sellCtx,
+                'needs_stellar_passkey_sign' => $usePasskey,
+                'stellar_passkey_sign_kind' => $usePasskey ? 'offramp' : null,
+                'stellar_sender_address' => $senderAddr,
+            ], $this->boundlessPayPendingFields($ctx), $this->koraPendingFields($ctx)), JSON_UNESCAPED_UNICODE),
             'expires_at' => date('Y-m-d H:i:s', time() + 30 * 60),
         ]);
 
         $this->userModel->setPendingTransaction($from, $pendingId);
-        $this->sendPinConfirmPrompt(
-            $from,
-            $pendingId,
-            $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset)
-        );
+
+        $body = $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset);
+        if ($usePasskey) {
+            $row = $this->pendingTx->findById($pendingId);
+            $expiresAt = $row ? strtotime((string) $row['expires_at']) : false;
+            if ($expiresAt === false || $expiresAt <= 0) {
+                $expiresAt = time() + 300;
+            }
+            $url = StellarPasskeyUrls::buildConfirmUrl($pendingId, $from, (int) $expiresAt);
+            $this->whatsapp->sendCTAUrlButton(
+                $from,
+                $body . "\n\n" .
+                    'Type *cancel* to abort.',
+                'Authenticate',
+                $url
+            );
+
+            return StepResult::complete([
+                'action' => 'sell_passkey_queued_stellar',
+                'pending_id' => $pendingId,
+            ]);
+        }
+
+        $this->sendPinConfirmPrompt($from, $pendingId, $body);
 
         return StepResult::complete([
             'action' => 'sell_pin_queued_stellar',
@@ -317,36 +1061,86 @@ final class ExecutionService
         $name = (string) ($ctx['account_name'] ?? '');
         $acct = (string) ($ctx['account_number'] ?? '');
         $bankDisplay = (string) ($ctx['bank_name'] ?? '');
+        $usePasskey = ArcPasskeyUrls::shouldUsePasskeyForArc($userRow);
+        $senderAddr = (string) (ArcAddress::activeFromUser($userRow) ?? '');
+        $sellCtx = $this->sellCtxSnapshot($ctx);
+        $usePool = SendraCentiivRampService::isExactNgnIntermediarySell([], $sellCtx);
+        $target = (float) ($ctx['target_receive_ngn'] ?? 0);
+
+        $afford = ArcGasFee::assertCanSend($userRow, $amountStr, null);
+        $arcFeeEstimate = is_array($afford['estimate'] ?? null) ? $afford['estimate'] : null;
+        if (empty($afford['ok'])) {
+            $this->whatsapp->sendMessage(
+                $from,
+                '⚠️ ' . (string) ($afford['error'] ?? 'Not enough Arc USDC for amount + network fee.')
+            );
+
+            return StepResult::complete(['action' => 'sell_arc_insufficient_for_fee']);
+        }
+        $arcFeeLine = ArcGasFee::whatsappLine($arcFeeEstimate);
 
         $pendingId = $this->pendingTx->create([
             'user_phone' => $from,
             'tx_type' => 'offramp_arc_centiiv',
             'amount' => $amountStr,
             'currency' => $asset,
-            'recipient_address' => (string) ($userRow['arc_address'] ?? ''),
-            'human_description' => json_encode([
+            'recipient_address' => $senderAddr,
+            'human_description' => json_encode(array_merge([
                 'kind' => 'arc_centiiv_offramp',
                 'aptos_v2' => true,
                 'chain' => 'arc',
                 'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
                 'fiat' => $ctx['fiat'] ?? 'NGN',
-                'target_receive_ngn' => (float) ($ctx['target_receive_ngn'] ?? 0),
+                'target_receive_ngn' => $target,
                 'receive_ngn_display' => $ctx['receive_ngn_display'] ?? null,
                 'sendra_quoted_receive_ngn' => (float) ($ctx['sendra_quoted_receive_ngn'] ?? 0),
+                'sendra_intermediary_payout' => ($usePool || in_array((string) ($sellCtx['payout_rail'] ?? ''), ['boundlesspay', 'kora', 'korapay'], true)) ? '1' : '0',
+                'sendra_requested_ngn' => $usePool
+                    ? (string) round($target, 2)
+                    : (string) ($sellCtx['kora_ngn_amount'] ?? $sellCtx['boundlesspay_ngn_amount'] ?? $sellCtx['sendra_requested_ngn'] ?? ''),
                 'account_name' => $name,
                 'account_number' => $acct,
                 'bank_name' => $bankDisplay,
-                'sell_ctx' => $this->sellCtxSnapshot($ctx),
-            ], JSON_UNESCAPED_UNICODE),
+                'bank_code' => $ctx['bank_code'] ?? '',
+                'sell_ctx' => $sellCtx,
+                'needs_arc_passkey_sign' => $usePasskey,
+                'arc_passkey_sign_kind' => $usePasskey ? 'offramp' : null,
+                'arc_sender_address' => $senderAddr,
+                'arc_fee_estimate_usdc' => $arcFeeEstimate['estimated_usdc'] ?? null,
+                'arc_fee_prefund_usdc' => $arcFeeEstimate['prefund_usdc'] ?? null,
+                'arc_fee_first_send' => !empty($arcFeeEstimate['first_send']),
+            ], $this->boundlessPayPendingFields($ctx), $this->koraPendingFields($ctx)), JSON_UNESCAPED_UNICODE),
             'expires_at' => date('Y-m-d H:i:s', time() + 30 * 60),
         ]);
 
         $this->userModel->setPendingTransaction($from, $pendingId);
-        $this->sendPinConfirmPrompt(
-            $from,
-            $pendingId,
-            $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset)
-        );
+
+        $body = $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset);
+        if ($arcFeeLine !== '') {
+            $body .= "\n" . $arcFeeLine;
+        }
+        if ($usePasskey) {
+            $row = $this->pendingTx->findById($pendingId);
+            $expiresAt = $row ? strtotime((string) $row['expires_at']) : false;
+            if ($expiresAt === false || $expiresAt <= 0) {
+                $expiresAt = time() + 300;
+            }
+            $url = ArcPasskeyUrls::buildConfirmUrl($pendingId, $from, (int) $expiresAt);
+            $this->whatsapp->sendCTAUrlButton(
+                $from,
+                $body . "\n\n" .
+                    'Type *cancel* to abort.',
+                'Authenticate',
+                $url
+            );
+
+            return StepResult::complete([
+                'action' => 'sell_passkey_queued_arc',
+                'pending_id' => $pendingId,
+            ]);
+        }
+
+        $this->sendPinConfirmPrompt($from, $pendingId, $body);
 
         return StepResult::complete([
             'action' => 'sell_pin_queued_arc',
@@ -367,16 +1161,19 @@ final class ExecutionService
         $bankDisplay = (string) ($ctx['bank_name'] ?? '');
         $target = (float) ($ctx['target_receive_ngn'] ?? 0);
         $usePool = $target > 0 && SendraCentiivRampService::isIntermediaryNgnPayoutEnabled();
+        $usePasskey = AptosPasskeyUrls::shouldUsePasskeyForAptos($userRow);
+        $senderAddr = (string) (AptosAddress::activeFromUser($userRow) ?? '');
 
         $pendingId = $this->pendingTx->create([
             'user_phone' => $from,
             'tx_type' => 'offramp_daya_aptos',
             'amount' => $amountStr,
             'currency' => $asset,
-            'recipient_address' => (string) ($userRow['aptos_address'] ?? ''),
+            'recipient_address' => $senderAddr,
             'human_description' => json_encode([
                 'kind' => 'daya_aptos_offramp',
                 'aptos_v2' => true,
+                'chain' => 'aptos',
                 'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
                 'fiat' => $ctx['fiat'] ?? 'NGN',
                 'asset' => $asset,
@@ -398,16 +1195,25 @@ final class ExecutionService
                 'sendra_ledger_asset' => $asset,
                 'sendra_ledger_amount' => $amountStr,
                 'sell_ctx' => $this->sellCtxSnapshot($ctx),
+                'needs_aptos_passkey_sign' => $usePasskey,
+                'aptos_passkey_sign_kind' => $usePasskey ? 'offramp' : null,
+                'aptos_sender_address' => $senderAddr,
             ], JSON_UNESCAPED_UNICODE),
             'expires_at' => date('Y-m-d H:i:s', time() + 30 * 60),
         ]);
 
         $this->userModel->setPendingTransaction($from, $pendingId);
-        $this->sendPinConfirmPrompt(
-            $from,
-            $pendingId,
-            $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset)
-        );
+        $body = $this->buildPayoutConfirmBody($ctx, $name, $acct, $bankDisplay, $amountStr, $asset);
+        if ($usePasskey) {
+            return $this->sendAptosPasskeyConfirmPrompt(
+                $from,
+                $pendingId,
+                $body,
+                'sell_passkey_queued_daya'
+            );
+        }
+
+        $this->sendPinConfirmPrompt($from, $pendingId, $body);
 
         return StepResult::complete([
             'action' => 'sell_pin_queued_daya',
@@ -443,6 +1249,14 @@ final class ExecutionService
             'crypto_amount' => (string) $ctx->stateValue('crypto_amount', ''),
             'asset' => (string) $ctx->stateValue('asset', ''),
             'wallet_chain' => (string) $ctx->stateValue('wallet_chain', 'aptos'),
+            'bank_code' => (string) $ctx->stateValue('bank_code', ''),
+            'bank_name' => (string) $ctx->stateValue('bank_name', ''),
+            'preset_account' => (string) $ctx->stateValue('preset_account', ''),
+            'preset_bank_guess' => (string) $ctx->stateValue('preset_bank_guess', ''),
+            'xof_country' => (string) $ctx->stateValue('xof_country', ''),
+            'xof_mode' => (string) $ctx->stateValue('xof_mode', ''),
+            'payout_rail' => (string) $ctx->stateValue('payout_rail', ''),
+            'target_receive_ngn' => (float) $ctx->stateValue('target_receive_ngn', 0),
         ];
     }
 
@@ -471,13 +1285,132 @@ final class ExecutionService
             'wallet_chain' => (string) ($ctx['wallet_chain'] ?? 'aptos'),
             'daya_bank_code' => (string) ($ctx['daya_bank_code'] ?? ''),
             'ramp' => (string) ($ctx['ramp'] ?? ''),
+            'xof_country' => (string) ($ctx['xof_country'] ?? ''),
+            'dest_country' => (string) ($ctx['dest_country'] ?? $ctx['xof_country'] ?? ''),
+            'xof_mode' => (string) ($ctx['xof_mode'] ?? ''),
+            'payout_rail' => (string) ($ctx['payout_rail'] ?? ''),
+            'boundlesspay_quote_id' => (string) ($ctx['boundlesspay_quote_id'] ?? ''),
+            'boundlesspay_ngn_amount' => (float) ($ctx['boundlesspay_ngn_amount'] ?? 0),
+            'boundlesspay_fee_ngn' => (float) ($ctx['boundlesspay_fee_ngn'] ?? 0),
+            'boundlesspay_rate' => (float) ($ctx['boundlesspay_rate'] ?? 0),
+            'boundlesspay_xof_amount' => (float) ($ctx['boundlesspay_xof_amount'] ?? 0),
+            'funding_rail' => (string) ($ctx['funding_rail'] ?? ''),
+            'kora_operator_slug' => (string) ($ctx['kora_operator_slug'] ?? ''),
+            'kora_dest_currency' => (string) ($ctx['kora_dest_currency'] ?? ''),
+            'kora_payout_type' => (string) ($ctx['kora_payout_type'] ?? ''),
+            'kora_bank_code' => (string) ($ctx['kora_bank_code'] ?? ''),
+            'kora_bank_slug' => (string) ($ctx['kora_bank_slug'] ?? ''),
+            'kora_ngn_amount' => (float) ($ctx['kora_ngn_amount'] ?? 0),
+            'kora_transfer_ngn' => (float) ($ctx['kora_transfer_ngn'] ?? 0),
+            'kora_dest_amount' => (float) ($ctx['kora_dest_amount'] ?? 0),
+            'kora_rate' => (float) ($ctx['kora_rate'] ?? 0),
+            'kora_rate_reference' => (string) ($ctx['kora_rate_reference'] ?? ''),
+            'centiiv_va_pay_ngn' => (float) ($ctx['centiiv_va_pay_ngn'] ?? 0),
+            'kora_deposit_fee_ngn' => (float) ($ctx['kora_deposit_fee_ngn'] ?? 0),
+            'kora_sendra_fee_ngn' => (float) ($ctx['kora_sendra_fee_ngn'] ?? 0),
+            'kora_centiiv_disburse_fee_ngn' => (float) ($ctx['kora_centiiv_disburse_fee_ngn'] ?? 0),
+            'sendra_intermediary_payout' => (string) ($ctx['sendra_intermediary_payout'] ?? ''),
+            'sendra_requested_ngn' => (string) ($ctx['sendra_requested_ngn'] ?? ''),
         ];
-        $snapshot['sendra_resolved_requested_ngn'] = SendraCentiivRampService::resolveIntermediaryRequestedNgnFromPendingMeta(
-            [],
-            $snapshot
-        );
+        // BoundlessPay XOF funds via temporary NGN VA checkout — not Centiiv pool.
+        $boundlessXof = strtolower((string) ($snapshot['payout_rail'] ?? '')) === 'boundlesspay'
+            || (
+                strtoupper((string) ($snapshot['fiat'] ?? '')) === 'XOF'
+                && SendraBoundlessPayRampService::isXofRail()
+            );
+        if ($boundlessXof) {
+            $snapshot['payout_rail'] = 'boundlesspay';
+            $snapshot['funding_rail'] = 'boundlesspay_va';
+            $snapshot['sendra_intermediary_payout'] = '0';
+        } elseif (SendraCentiivRampService::isExactNgnIntermediarySell([], $snapshot)) {
+            $snapshot['sendra_intermediary_payout'] = '1';
+            $snapshot['sendra_resolved_requested_ngn'] = SendraCentiivRampService::resolveIntermediaryRequestedNgnFromPendingMeta(
+                [],
+                $snapshot
+            );
+        } else {
+            $snapshot['sendra_intermediary_payout'] = '0';
+        }
 
         return $snapshot;
+    }
+
+    /**
+     * Top-level pending meta keys for BoundlessPay XOF correlation / webhook lookup.
+     *
+     * @param array<string, mixed> $ctx
+     * @return array<string, mixed>
+     */
+    /** Hide partner brand names in WhatsApp funding instructions. */
+    private static function userFacingFundingBankName(string $bankName): string
+    {
+        $bankName = trim($bankName);
+        if ($bankName === '' || stripos($bankName, 'boundless') !== false) {
+            return 'Naira virtual account';
+        }
+
+        return $bankName;
+    }
+
+    private function boundlessPayPendingFields(array $ctx): array
+    {
+        $rail = strtolower(trim((string) ($ctx['payout_rail'] ?? '')));
+        $fiat = strtoupper(trim((string) ($ctx['fiat'] ?? '')));
+        if ($rail === 'kora' || $rail === 'korapay') {
+            return [];
+        }
+        if ($rail !== 'boundlesspay' && !($fiat === 'XOF' && \App\Services\SendraBoundlessPayRampService::isXofRail())) {
+            return [];
+        }
+
+        return array_filter([
+            'payout_rail' => 'boundlesspay',
+            'funding_rail' => 'boundlesspay_va',
+            'xof_country' => (string) ($ctx['xof_country'] ?? ''),
+            'boundlesspay_quote_id' => (string) ($ctx['boundlesspay_quote_id'] ?? ''),
+            'boundlesspay_ngn_amount' => (float) ($ctx['boundlesspay_ngn_amount'] ?? 0) ?: null,
+            'boundlesspay_fee_ngn' => (float) ($ctx['boundlesspay_fee_ngn'] ?? 0) ?: null,
+            'boundlesspay_rate' => (float) ($ctx['boundlesspay_rate'] ?? 0) ?: null,
+            'boundlesspay_xof_amount' => (float) ($ctx['boundlesspay_xof_amount'] ?? 0) ?: null,
+        ], static fn ($v) => $v !== null && $v !== '' && $v !== 0 && $v !== 0.0);
+    }
+
+    /**
+     * @param array<string, mixed> $ctx
+     * @return array<string, mixed>
+     */
+    private function koraPendingFields(array $ctx): array
+    {
+        $rail = strtolower(trim((string) ($ctx['payout_rail'] ?? '')));
+        if ($rail !== 'kora' && $rail !== 'korapay') {
+            return [];
+        }
+
+        $funding = strtolower(trim((string) ($ctx['funding_rail'] ?? 'kora_wallet')));
+        if ($funding !== 'centiiv_va' && $funding !== 'kora_wallet') {
+            $funding = 'kora_wallet';
+        }
+
+        return array_filter([
+            'payout_rail' => 'kora',
+            'funding_rail' => $funding,
+            'dest_country' => (string) ($ctx['dest_country'] ?? $ctx['xof_country'] ?? ''),
+            'xof_country' => (string) ($ctx['xof_country'] ?? $ctx['dest_country'] ?? ''),
+            'kora_operator_slug' => (string) ($ctx['kora_operator_slug'] ?? ''),
+            'kora_dest_currency' => (string) ($ctx['kora_dest_currency'] ?? $ctx['fiat'] ?? ''),
+            'kora_payout_type' => (string) ($ctx['kora_payout_type'] ?? '') ?: null,
+            'kora_bank_code' => (string) ($ctx['kora_bank_code'] ?? $ctx['bank_code'] ?? '') ?: null,
+            'kora_bank_slug' => (string) ($ctx['kora_bank_slug'] ?? '') ?: null,
+            'kora_ngn_amount' => (float) ($ctx['kora_ngn_amount'] ?? 0) ?: null,
+            'kora_transfer_ngn' => (float) ($ctx['kora_transfer_ngn'] ?? 0) ?: null,
+            'kora_dest_amount' => (float) ($ctx['kora_dest_amount'] ?? 0) ?: null,
+            'kora_rate' => (float) ($ctx['kora_rate'] ?? 0) ?: null,
+            'kora_rate_reference' => (string) ($ctx['kora_rate_reference'] ?? '') ?: null,
+            'centiiv_va_pay_ngn' => (float) ($ctx['centiiv_va_pay_ngn'] ?? 0) ?: null,
+            'sendra_intermediary_payout' => '1',
+            'sendra_requested_ngn' => (string) ($ctx['sendra_requested_ngn'] ?? '')
+                ?: ((float) ($ctx['kora_ngn_amount'] ?? 0) > 0 ? (string) round((float) $ctx['kora_ngn_amount'], 2) : null),
+        ], static fn ($v) => $v !== null && $v !== '' && $v !== 0 && $v !== 0.0);
     }
 
     /**
@@ -532,6 +1465,32 @@ final class ExecutionService
             'Enter PIN',
             $url
         );
+    }
+
+    private function sendAptosPasskeyConfirmPrompt(
+        string $from,
+        string $pendingId,
+        string $bodyText,
+        string $action
+    ): StepResult {
+        $row = $this->pendingTx->findById($pendingId);
+        $expiresAt = $row ? strtotime((string) $row['expires_at']) : false;
+        if ($expiresAt === false || $expiresAt <= 0) {
+            $expiresAt = time() + 300;
+        }
+        $url = AptosPasskeyUrls::buildConfirmUrl($pendingId, $from, (int) $expiresAt);
+        $this->whatsapp->sendCTAUrlButton(
+            $from,
+            $bodyText . "\n\n" .
+                'Type *cancel* to abort.',
+            'Authenticate',
+            $url
+        );
+
+        return StepResult::complete([
+            'action' => $action,
+            'pending_id' => $pendingId,
+        ]);
     }
 
     /**

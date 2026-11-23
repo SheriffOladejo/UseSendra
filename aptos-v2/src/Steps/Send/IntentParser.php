@@ -27,11 +27,19 @@ final class IntentParser
             return false;
         }
 
-        return !preg_match('/\b(naira|ngn)\b/i', $messageLower);
+        // Fiat / XOF MoMo cash-outs are handled by sell:naira (incl. send 5 usdc to 228…).
+        if (preg_match('/\b(naira|ngn|xof|cfa|kes)\b/i', $messageLower)) {
+            return false;
+        }
+        if (\AptosV2\Steps\Sell\FiatIntentParser::parse($messageLower) !== null) {
+            return false;
+        }
+
+        return true;
     }
 
     /**
-     * @return array{amount: string, currency: string, recipient: string}|null
+     * @return array{amount: string, currency: string, recipient: string, stellar_memo?: array{type: string, value: string}|null}|null
      */
     public static function parse(string $message): ?array
     {
@@ -45,6 +53,14 @@ final class IntentParser
             $currency = 'USDT';
         }
         $recipient = trim($matches[3]);
+        $stellarMemo = null;
+        $hasInlineMemo = false;
+
+        if (preg_match('/^(.*?)\s+(?:with\s+)?memo(?:\s*[:=]|\s+)(.+)$/i', $recipient, $memoMatch) === 1) {
+            $recipient = trim($memoMatch[1]);
+            $hasInlineMemo = true;
+            $stellarMemo = \AptosV2\Support\StellarMemo::normalize($memoMatch[2]);
+        }
 
         if (!is_numeric($amount) || (float) $amount <= 0) {
             return null;
@@ -54,10 +70,16 @@ final class IntentParser
             return null;
         }
 
-        return [
+        $out = [
             'amount' => $amount,
             'currency' => $currency,
             'recipient' => $recipient,
         ];
+        if ($hasInlineMemo) {
+            $out['stellar_memo'] = $stellarMemo;
+            $out['memo_prompted'] = true;
+        }
+
+        return $out;
     }
 }

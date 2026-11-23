@@ -1,31 +1,40 @@
-# Sendra payout receipt (HTML/CSS)
+# Sendra buy / sell receipts (HTML + GD)
 
-Edit `payout.html` for layout and styling. Placeholders are filled by `SendraPayoutReceiptHtmlRenderer`.
+Templates:
 
-| Placeholder | Source |
-|-------------|--------|
-| `amount_ngn` | NGN paid out |
-| `withdraw_amount` | Crypto debited (e.g. `17.764 USDC`) |
-| `conversion_rate` | e.g. `₦1,374.52` (from quote or NGN÷crypto) |
-| `bank_name`, `account_name`, `account_number` | Beneficiary |
-| `sender_name` | Usually **Nomba Financial Services** |
-| `display_reference` | Same id as Opay **Remark** / Nomba `API-TRANSFER-…` when available |
-| `completed_at` | Completion time (Africa/Lagos by default) |
+- `buy.html` — on-ramp (NGN paid → crypto received)
+- `payout.html` — off-ramp / sell (crypto → bank withdrawal)
+- `rates.html` — rate card
 
-Enable HTML rendering:
+Placeholders are filled by `SendraPayoutReceiptHtmlRenderer`. Production on this host uses the GD path in `SendraPayoutReceiptImageService` (Chromium snap is unreliable as www-data); keep HTML and GD layouts in sync.
+
+## Buy vs sell
+
+| | Buy | Sell |
+|--|--|--|
+| Hero | You paid ₦… | You withdrew ₦… |
+| Sub line | You received [asset] | From [asset] |
+| Type pill | green `✓ buy` | peach `✓ sell` |
+| Bank block | Paid to (deposit account) | Sent to (withdrawal account) |
+
+## Verification QR
+
+Both receipts embed a signed QR pointing at `https://usesendra.com/verify?t=…`.
+
+- Issuer / verifier: `SendraReceiptVerificationService`
+- Public page: `wallet/receipt-verify.php` (nginx `/verify`)
+- Optional secret: `SENDRA_RECEIPT_VERIFY_SECRET` (falls back to PIN confirm / internal API secret)
+
+## Preview / WhatsApp QA
+
+```bash
+php src/scripts/generate_receipt_preview.php
+php src/scripts/send_receipt_redesign_tests.php 2348164727987
+```
+
+Optional HTML capture (when Chromium works):
 
 ```env
 SENDRA_RECEIPT_USE_HTML=1
-# optional:
 SENDRA_RECEIPT_CHROMIUM_PATH=/usr/bin/chromium-browser
 ```
-
-Install Chromium on Ubuntu: `apt install chromium-browser`
-
-Preview:
-
-```bash
-SENDRA_RECEIPT_USE_HTML=1 php src/scripts/generate_receipt_preview.php
-```
-
-You can replace `payout.html` entirely with your own design; keep the `{{placeholders}}` or add new ones in `SendraPayoutReceiptHtmlRenderer::viewModel()`.

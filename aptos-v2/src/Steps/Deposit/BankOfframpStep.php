@@ -43,7 +43,13 @@ final class BankOfframpStep extends AbstractStep
         // Check if user has a saved bank account
         $bankRow = null;
         try {
-            $stmt = $ctx->db->prepare("SELECT account_number, bank_code, account_name, bank_name FROM pending_offramps WHERE user_phone = ? ORDER BY created_at DESC LIMIT 1");
+            $stmt = $ctx->db()->prepare(
+                'SELECT account_number, bank_code, account_name, bank_name
+                 FROM pending_offramps
+                 WHERE user_phone = ?
+                 ORDER BY created_at DESC
+                 LIMIT 1'
+            );
             $stmt->execute([$ctx->from]);
             $bankRow = $stmt->fetch(\PDO::FETCH_ASSOC);
         } catch (\Throwable $e) {

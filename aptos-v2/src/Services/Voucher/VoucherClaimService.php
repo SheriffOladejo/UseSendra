@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\SendraVoucherService;
 use App\Services\WhatsAppService;
 use AptosV2\Persistence\TransactionHistoryRepository;
+use AptosV2\Support\AptosAddress;
 use AptosV2\Support\AptosServiceClient;
 use AptosV2\Support\PinPromptService;
 
@@ -80,10 +81,11 @@ final class VoucherClaimService
         }
 
         if ($ensured['is_new']) {
+            $readyAddr = (string) (AptosAddress::activeFromUser($recipientUser) ?? '');
             $this->whatsapp->sendMessage(
                 $recipientPhone,
                 "✅ *Your Sendra wallet is ready!*\n\n" .
-                "📍 *Address:*\n`" . (string) ($recipientUser['aptos_address'] ?? '') . '`'
+                "📍 *Address:*\n`{$readyAddr}`"
             );
             $this->pinPrompts->sendSetupPrompt($recipientPhone);
         }
@@ -101,7 +103,9 @@ final class VoucherClaimService
         $stmt->execute([$voucher['created_by']]);
         $sender = $stmt->fetch(\PDO::FETCH_ASSOC);
 
-        if (!is_array($sender) || empty($sender['encrypted_private_key'])) {
+        $senderAddress = is_array($sender) ? (string) (AptosAddress::fromUser($sender) ?? '') : '';
+        $senderKey = is_array($sender) ? (string) ($sender['encrypted_private_key'] ?? '') : '';
+        if ($senderAddress === '' || $senderKey === '') {
             return ['success' => false, 'message' => 'Sender account error'];
         }
 
@@ -117,7 +121,7 @@ final class VoucherClaimService
             return ['success' => false, 'message' => $ensured['error']];
         }
         $recipientUser = $ensured['user'];
-        $recipientAddress = (string) ($recipientUser['aptos_address'] ?? '');
+        $recipientAddress = (string) (AptosAddress::activeFromUser($recipientUser ?? []) ?? '');
         if ($recipientAddress === '') {
             $this->db->prepare('UPDATE vouchers SET status = \'pending\', claimed_by = NULL, claimed_at = NULL WHERE id = ?')
                 ->execute([$voucher['id']]);
@@ -126,8 +130,8 @@ final class VoucherClaimService
         }
 
         $result = $this->aptosClient->executeTransfer([
-            'sender_address' => $sender['aptos_address'],
-            'encrypted_private_key' => $sender['encrypted_private_key'],
+            'sender_address' => $senderAddress,
+            'encrypted_private_key' => $senderKey,
             'recipient' => $recipientAddress,
             'amount' => $voucher['amount'],
             'currency' => $voucher['currency'],
@@ -152,9 +156,8 @@ final class VoucherClaimService
             'direction' => 'out',
             'amount' => $voucher['amount'],
             'currency' => $voucher['currency'],
-            'chain' => 'aptos',
             'status' => 'confirmed',
-            'aptos_address' => $sender['aptos_address'],
+            'aptos_address' => $senderAddress,
             'counterparty' => $recipientAddress,
             'tx_hash' => $hash,
             'explorer_url' => $explorerUrl,
@@ -164,10 +167,9 @@ final class VoucherClaimService
             'direction' => 'in',
             'amount' => $voucher['amount'],
             'currency' => $voucher['currency'],
-            'chain' => 'aptos',
             'status' => 'confirmed',
             'aptos_address' => $recipientAddress,
-            'counterparty' => $sender['aptos_address'],
+            'counterparty' => $senderAddress,
             'tx_hash' => $hash,
             'explorer_url' => $explorerUrl,
         ]);
@@ -195,7 +197,7 @@ final class VoucherClaimService
             $this->whatsapp->sendMessage(
                 $recipientPhone,
                 "✅ *Your Sendra wallet is ready!*\n\n" .
-                "📍 *Address:*\n`{$recipientAddress}`"
+                "📍 *Address:*\n`" . (string) (AptosAddress::activeFromUser($recipientUser ?? []) ?? $recipientAddress) . '`'
             );
             $this->pinPrompts->sendSetupPrompt($recipientPhone);
         }

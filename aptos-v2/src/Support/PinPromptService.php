@@ -9,6 +9,11 @@ use App\Services\PinConfirmTokenService;
 use App\Services\WhatsAppService;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Services\Sell\PinConfirmSummary;
+use AptosV2\Support\AptosPasskeyUrls;
+use AptosV2\Support\ArcGasFee;
+use AptosV2\Support\ArcPasskeyUrls;
+use AptosV2\Support\StellarPasskeyUrls;
+use AptosV2\Support\WalletChoice;
 
 /**
  * Web-only PIN prompts (setup, confirm, change). Rejects in-chat 6-digit PIN entry.
@@ -104,11 +109,58 @@ final class PinPromptService
             $summary['rows']
         );
 
-        $url = V2PinConfirmUrls::buildConfirmUrl(
-            $pendingId,
-            $phone,
-            strtotime((string) ($pending['expires_at'] ?? '')) ?: (time() + 300)
-        );
+        $expires = strtotime((string) ($pending['expires_at'] ?? '')) ?: (time() + 300);
+        $meta = $this->pendingTx->decodeMeta($pending);
+        $chain = strtolower((string) ($meta['chain'] ?? ''));
+        $txType = (string) ($pending['tx_type'] ?? '');
+        $kind = (string) ($meta['kind'] ?? '');
+        $aptosOfframp = in_array($txType, ['offramp_oneclick_centiiv', 'offramp_daya_aptos'], true)
+            || in_array($kind, ['oneclick_centiiv_offramp', 'daya_aptos_offramp'], true)
+            || !empty($meta['needs_aptos_passkey_sign']);
+        $useAptosPasskey = AptosPasskeyUrls::shouldUsePasskeyForAptos($user)
+            && ($chain === WalletChoice::APTOS || $chain === '' || $aptosOfframp);
+        $useArcPasskey = $chain === WalletChoice::ARC && ArcPasskeyUrls::shouldUsePasskeyForArc($user);
+        $useStellarPasskey = $chain === WalletChoice::STELLAR && StellarPasskeyUrls::shouldUsePasskeyForStellar($user);
+
+        if ($useAptosPasskey || $useArcPasskey || $useStellarPasskey) {
+            $url = $useAptosPasskey
+                ? AptosPasskeyUrls::buildConfirmUrl($pendingId, $phone, $expires)
+                : ($useArcPasskey
+                    ? ArcPasskeyUrls::buildConfirmUrl($pendingId, $phone, $expires)
+                    : StellarPasskeyUrls::buildConfirmUrl($pendingId, $phone, $expires));
+            $feeExtra = '';
+            if ($useArcPasskey) {
+                $feeLine = '';
+                if (!empty($meta['arc_fee_estimate_usdc'])) {
+                    $feeLine = ArcGasFee::whatsappLine([
+                        'success' => true,
+                        'estimated_usdc' => $meta['arc_fee_estimate_usdc'],
+                        'prefund_usdc' => $meta['arc_fee_prefund_usdc'] ?? null,
+                        'first_send' => !empty($meta['arc_fee_first_send']),
+                    ]);
+                } else {
+                    $feeLine = ArcGasFee::whatsappLine(ArcGasFee::estimateForUser(
+                        $user,
+                        (string) ($pending['recipient_address'] ?? ''),
+                        (string) ($pending['amount'] ?? '')
+                    ));
+                }
+                if ($feeLine !== '') {
+                    $feeExtra = "\n" . $feeLine;
+                }
+            }
+            $this->whatsapp->sendCTAUrlButton(
+                $phone,
+                "⏳ *{$summary['title']}*\n\n" . implode("\n", $lines) . $feeExtra . "\n\n" .
+                'Type *cancel* to abort.',
+                'Authenticate',
+                $url
+            );
+
+            return;
+        }
+
+        $url = V2PinConfirmUrls::buildConfirmUrl($pendingId, $phone, $expires);
 
         $this->whatsapp->sendCTAUrlButton(
             $phone,

@@ -12,6 +12,8 @@ use AptosV2\Steps\Commands\RateStep;
 use AptosV2\Steps\Commands\ReceiveStep;
 use AptosV2\Steps\Commands\CreateArcStep;
 use AptosV2\Steps\Commands\CreateStellarStep;
+use AptosV2\Steps\Commands\OptInPasskeyStep;
+use AptosV2\Steps\Commands\OptOutPasskeyStep;
 use AptosV2\Steps\Onboard\CreateAccountStep as OnboardCreateAccountStep;
 use AptosV2\Steps\Onboard\WelcomeStep as OnboardWelcomeStep;
 use AptosV2\Steps\Deposit\AmountStep as DepositAmountStep;
@@ -48,6 +50,8 @@ use AptosV2\Steps\Sell\BankStep as SellBankStep;
 use AptosV2\Steps\Sell\EntryStep as SellEntryStep;
 use AptosV2\Steps\Sell\NairaEntryStep as SellNairaEntryStep;
 use AptosV2\Steps\Sell\NetworkStep as SellNetworkStep;
+use AptosV2\Steps\Sell\ReceiverNameStep as SellReceiverNameStep;
+use AptosV2\Steps\Sell\SendModeStep as SellSendModeStep;
 use AptosV2\Steps\Sell\BankOcrStep as SellBankOcrStep;
 use AptosV2\Steps\Sell\OcrAmountStep as SellOcrAmountStep;
 use AptosV2\Steps\Send\StartStep as SendStartStep;
@@ -67,6 +71,8 @@ return [
     'cmd:rate'    => RateStep::class,
     'cmd:create_stellar' => CreateStellarStep::class,
     'cmd:create_arc' => CreateArcStep::class,
+    'cmd:opt_in_passkey' => OptInPasskeyStep::class,
+    'cmd:opt_out_passkey' => OptOutPasskeyStep::class,
 
     // ── Onboarding (unregistered users) ───────────────────────────────────────
     'onboard:welcome' => OnboardWelcomeStep::class,
@@ -75,6 +81,7 @@ return [
     // ── Send (P2P USDT/USDC) ─────────────────────────────────────────────────
     'send:start' => SendStartStep::class,
     'send:wallet' => \AptosV2\Steps\Send\WalletStep::class,
+    'send:memo' => \AptosV2\Steps\Send\MemoStep::class,
 
     // ── Swap (USDT <-> USDC) ─────────────────────────────────────────────────
     'swap:start'   => SwapStartStep::class,
@@ -84,8 +91,10 @@ return [
     'sell:entry'   => SellEntryStep::class,
     'sell:wallet'  => \AptosV2\Steps\Sell\WalletStep::class,
     'sell:naira'   => SellNairaEntryStep::class,
+    'sell:send_mode' => SellSendModeStep::class,
     'sell:amount'  => SellAmountStep::class,
     'sell:network' => SellNetworkStep::class,
+    'sell:receiver_name' => SellReceiverNameStep::class,
     'sell:asset'   => SellAssetStep::class,
     'sell:bank'    => SellBankStep::class,
     'sell:ocr'     => SellBankOcrStep::class,

@@ -16,6 +16,7 @@ use AptosV2\Services\Sell\DayaOfframpExecutionService;
 use AptosV2\Services\Sell\NativeStellarOfframpExecutionService;
 use AptosV2\Services\Sell\OneClickOfframpExecutionService;
 use AptosV2\Services\Sell\OneClickOfframpSetupService;
+use AptosV2\Services\Migration\WalletMigrationExecutionService;
 use AptosV2\Services\Sell\PostPinExecutionService;
 use AptosV2\Services\Sell\SellIntermediaryPool;
 use AptosV2\Services\Send\ClaimedTransferExecutionService;
@@ -100,6 +101,7 @@ final class PinConfirmBootstrap
             $stellarOfframp,
             $arcOfframp,
             $dayaOfframp,
+            new WalletMigrationExecutionService($user, $whatsapp, $pendingTx, $aptos, $stellarClient, $arcClient),
         );
 
         return [$db, $whatsapp, $pinWeb, $postPin];

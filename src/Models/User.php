@@ -35,36 +35,78 @@ class User
     public function findByAptosAddress($aptosAddress)
     {
         try {
-            $stmt = $this->db->prepare("SELECT * FROM {$this->table} WHERE aptos_address = :aptos_address");
+            $stmt = $this->db->prepare(
+                "SELECT * FROM {$this->table}
+                 WHERE LOWER(aptos_address) = LOWER(:aptos_address)
+                    OR LOWER(aptos_passkey_address) = LOWER(:aptos_address)
+                 LIMIT 1"
+            );
             $stmt->execute(['aptos_address' => $aptosAddress]);
             return $stmt->fetch(PDO::FETCH_ASSOC);
         } catch (\PDOException $e) {
-            error_log("Error finding user: " . $e->getMessage());
-            return false;
+            // Fallback if aptos_passkey_address column is missing.
+            try {
+                $stmt = $this->db->prepare(
+                    "SELECT * FROM {$this->table} WHERE LOWER(aptos_address) = LOWER(:aptos_address) LIMIT 1"
+                );
+                $stmt->execute(['aptos_address' => $aptosAddress]);
+                return $stmt->fetch(PDO::FETCH_ASSOC);
+            } catch (\PDOException $e2) {
+                error_log("Error finding user by Aptos address: " . $e2->getMessage());
+                return false;
+            }
         }
     }
 
     public function findByStellarAddress($stellarAddress)
     {
         try {
-            $stmt = $this->db->prepare("SELECT * FROM {$this->table} WHERE stellar_address = :stellar_address");
+            $stmt = $this->db->prepare(
+                "SELECT * FROM {$this->table}
+                 WHERE stellar_address = :stellar_address
+                    OR stellar_passkey_address = :stellar_address
+                 LIMIT 1"
+            );
             $stmt->execute(['stellar_address' => $stellarAddress]);
             return $stmt->fetch(PDO::FETCH_ASSOC);
         } catch (\PDOException $e) {
-            error_log("Error finding user by Stellar address: " . $e->getMessage());
-            return false;
+            // Fallback if stellar_passkey_address column is missing.
+            try {
+                $stmt = $this->db->prepare(
+                    "SELECT * FROM {$this->table} WHERE stellar_address = :stellar_address LIMIT 1"
+                );
+                $stmt->execute(['stellar_address' => $stellarAddress]);
+                return $stmt->fetch(PDO::FETCH_ASSOC);
+            } catch (\PDOException $e2) {
+                error_log("Error finding user by Stellar address: " . $e2->getMessage());
+                return false;
+            }
         }
     }
 
     public function findByArcAddress($arcAddress)
     {
         try {
-            $stmt = $this->db->prepare("SELECT * FROM {$this->table} WHERE LOWER(arc_address) = LOWER(:arc_address) LIMIT 1");
+            $stmt = $this->db->prepare(
+                "SELECT * FROM {$this->table}
+                 WHERE LOWER(arc_address) = LOWER(:arc_address)
+                    OR LOWER(arc_passkey_address) = LOWER(:arc_address)
+                 LIMIT 1"
+            );
             $stmt->execute(['arc_address' => $arcAddress]);
             return $stmt->fetch(PDO::FETCH_ASSOC);
         } catch (\PDOException $e) {
-            error_log("Error finding user by Arc address: " . $e->getMessage());
-            return false;
+            // Fallback if arc_passkey_address column is missing.
+            try {
+                $stmt = $this->db->prepare(
+                    "SELECT * FROM {$this->table} WHERE LOWER(arc_address) = LOWER(:arc_address) LIMIT 1"
+                );
+                $stmt->execute(['arc_address' => $arcAddress]);
+                return $stmt->fetch(PDO::FETCH_ASSOC);
+            } catch (\PDOException $e2) {
+                error_log("Error finding user by Arc address: " . $e2->getMessage());
+                return false;
+            }
         }
     }
 
@@ -150,6 +192,10 @@ class User
      */
     public function addressExists($aptosAddress)
     {
+        $aptosAddress = is_string($aptosAddress) ? trim($aptosAddress) : '';
+        if ($aptosAddress === '') {
+            return false;
+        }
         $user = $this->findByAptosAddress($aptosAddress);
         return $user !== false && !empty($user);
     }

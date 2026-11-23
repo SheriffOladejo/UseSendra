@@ -65,7 +65,7 @@ final class SendraCentiivBuyReceiptFactory
             'display_reference' => $ref,
             'oneclick_reference' => $oneclickRef,
             'centiiv_order_id' => $orderId,
-            'completed_at' => SendraCentiivPayoutReceiptFactory::formatReceiptNow('M d, Y g:i A'),
+            'completed_at' => SendraCentiivPayoutReceiptFactory::formatReceiptNow('j M Y, g:i A T'),
             'status_label' => 'Successful',
             'payment_method' => 'Bank transfer',
         ];

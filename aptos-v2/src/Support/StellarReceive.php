@@ -59,25 +59,46 @@ final class StellarReceive
     }
 
     /**
-     * Address and memo each in their own bubble so tap-and-hold copies only that value.
+     * Deposit instructions: memo first, shared G next, then optional user C last.
+     * Each value is its own bubble so tap-and-hold copies only that value.
      */
-    public static function sendCopyableDeposit(WhatsAppService $whatsapp, string $to, ?string $memo): void
-    {
+    public static function sendCopyableDeposit(
+        WhatsAppService $whatsapp,
+        string $to,
+        ?string $memo,
+        ?string $userCAddress = null
+    ): void {
         $g = self::sharedAddress();
         $memoLine = $memo !== null && $memo !== '' ? $memo : '—';
 
-        $whatsapp->sendMessage($to, '📍 *Stellar address* — tap and hold to copy:');
-        usleep(250000);
-        $whatsapp->sendMessage($to, $g);
-        usleep(250000);
         $whatsapp->sendMessage($to, '🔢 *Memo (required)* — tap and hold to copy:');
         usleep(250000);
         $whatsapp->sendMessage($to, $memoLine);
+        usleep(250000);
+        $whatsapp->sendMessage($to, '📍 *Stellar address* — tap and hold to copy:');
+        usleep(250000);
+        $whatsapp->sendMessage($to, $g);
         usleep(250000);
         $whatsapp->sendMessage(
             $to,
             "Send *USDC or USDT* on Stellar to that address *and include the memo*.\n" .
             'Without the memo we cannot credit your wallet. Memo *text* or memo *ID* both work (paste the number).'
         );
+
+        $c = $userCAddress !== null ? trim($userCAddress) : '';
+        if ($c !== '' && StellarAddress::isContract($c)) {
+            usleep(250000);
+            $whatsapp->sendMessage(
+                $to,
+                '➕ *Optional — direct to your Stellar wallet* (no memo needed). Tap and hold to copy:'
+            );
+            usleep(250000);
+            $whatsapp->sendMessage($to, $c);
+            usleep(250000);
+            $whatsapp->sendMessage(
+                $to,
+                'Only use this if the sender can pay a *C…* contract address. Exchanges usually need the shared address + memo above.'
+            );
+        }
     }
 }

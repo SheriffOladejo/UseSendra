@@ -1232,7 +1232,35 @@ final class SendraCentiivRampService
     }
 
     /**
-     * Bank payout amount for intermediary mode from pending / sell_ctx (crypto-amount sells have target_receive_ngn=0).
+     * Exact-₦ sells (send X naira / fixed target) may use the Centiiv NGN pool + second-hop disburse.
+     * Direct USDC/USDT amount sells must NOT — Centiiv pays the user's bank on the order itself.
+     *
+     * @param array<string, mixed> $pm pending human_description / event meta
+     * @param array<string, mixed> $sellCtx
+     */
+    public static function isExactNgnIntermediarySell(array $pm, array $sellCtx = []): bool
+    {
+        if (!self::isIntermediaryNgnPayoutEnabled()) {
+            return false;
+        }
+
+        $fiat = strtoupper((string) ($pm['fiat'] ?? $sellCtx['fiat'] ?? 'NGN'));
+        if ($fiat !== 'NGN') {
+            return false;
+        }
+
+        // Direct crypto-amount sells store estimates in sendra_quoted_receive_ngn only.
+        // Pool routing is reserved for exact-₦ intents (target / send-naira).
+        $target = (float) ($pm['target_receive_ngn'] ?? $sellCtx['target_receive_ngn'] ?? 0);
+        if ($target >= 100) {
+            return true;
+        }
+
+        return !empty($pm['send_naira_quick']) || !empty($sellCtx['send_naira_quick']);
+    }
+
+    /**
+     * Bank payout amount for intermediary mode. Only exact-₦ sells; never a crypto-sell quote estimate.
      *
      * @param array<string, mixed> $pm pending human_description
      * @param array<string, mixed> $sellCtx
@@ -1257,26 +1285,18 @@ final class SendraCentiivRampService
             }
         }
 
+        // Exact-₦ only. Do not fall back to sendra_quoted_receive_ngn / receive_ngn_display —
+        // those exist on direct USDC/USDT sells and wrongly classified them as pool payouts.
         $candidates = [
             $pm['target_receive_ngn'] ?? null,
             $sellCtx['target_receive_ngn'] ?? null,
-            $sellCtx['sendra_resolved_requested_ngn'] ?? null,
-            $pm['sendra_resolved_requested_ngn'] ?? null,
-            $pm['sendra_quoted_receive_ngn'] ?? null,
-            $sellCtx['sendra_quoted_receive_ngn'] ?? null,
+            $pm['sendra_requested_ngn'] ?? null,
+            $sellCtx['sendra_requested_ngn'] ?? null,
         ];
         foreach ($candidates as $v) {
             if ($v !== null && is_numeric($v) && (float) $v > 0) {
                 return round((float) $v, 2);
             }
-        }
-        foreach ([$pm['receive_ngn_display'] ?? null, $sellCtx['receive_ngn_display'] ?? null] as $display) {
-            if (!is_string($display) && !is_numeric($display)) {
-                continue;
-            }
-            $parsed = (float) preg_replace('/[^\d.]/', '', (string) $display);
-
-            return $parsed > 0 ? round($parsed, 2) : 0.0;
         }
 
         return 0.0;
@@ -1298,10 +1318,47 @@ final class SendraCentiivRampService
     }
 
     /**
+     * Payment-API HMAC keys for money-moving requests (banking/disburse).
+     * Generate via POST /api/v1/wallet/transfer/credentials (secret shown once).
+     *
+     * @see https://c-vmch.readme.io/reference/request-signing-hmac
+     * @return ?array{public: string, secret: string}
+     */
+    public static function centiivPayoutSigningKeys(): ?array
+    {
+        $public = trim((string) ($_ENV['CENTIIV_PUBLIC_KEY'] ?? getenv('CENTIIV_PUBLIC_KEY') ?: ''));
+        $secret = trim((string) ($_ENV['CENTIIV_SECRET_KEY'] ?? getenv('CENTIIV_SECRET_KEY') ?: ''));
+        if ($public === '' || $secret === '') {
+            return null;
+        }
+
+        return ['public' => $public, 'secret' => $secret];
+    }
+
+    /**
+     * Headers that replace Authorization for signed payout requests.
+     * Sign the exact raw body string that will be sent (byte-for-byte).
+     *
+     * @return list<string>
+     */
+    public static function centiivPayoutSignedHeaders(string $rawBody, string $publicKey, string $secretKey): array
+    {
+        $timestamp = (string) (int) floor(microtime(true) * 1000);
+        $signature = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secretKey);
+
+        return [
+            'X-Api-Public-Key: ' . $publicKey,
+            'X-Api-Timestamp: ' . $timestamp,
+            'X-Api-Signature: ' . $signature,
+        ];
+    }
+
+    /**
      * Disburse exact NGN from Sendra's Centiiv account to a user's bank (post off-ramp conversion).
      *
      * Banking disburse lives on Direct Pay (api.centiiv.com). The liquidity aggregator
      * (api.centiiv.io / pk_live) does not expose POST /banking/disburse (returns 404).
+     * Prefer HMAC signing (CENTIIV_PUBLIC_KEY + CENTIIV_SECRET_KEY); bearer-only is rejected after 28 Nov 2026.
      *
      * @return array{success: bool, http_code: int, data: array<string, mixed>, raw: ?string, error: ?string}
      */
@@ -1347,12 +1404,13 @@ final class SendraCentiivRampService
         }
 
         $cntJwt = trim((string) ($_ENV['CENTIIV_JWT'] ?? getenv('CENTIIV_JWT') ?: ''));
-        if ($cntJwt !== '' && str_starts_with($cntJwt, 'cnt-')) {
+        $hasSigning = self::centiivPayoutSigningKeys() !== null;
+        if ($hasSigning || ($cntJwt !== '' && str_starts_with($cntJwt, 'cnt-'))) {
             // Direct Pay is configured but failed — do not also 404-spam the aggregator.
             return $direct;
         }
 
-        // No cnt- JWT: last-resort try aggregator (historically 404 on /banking/disburse).
+        // No Payment API credentials: last-resort try aggregator (historically 404 on /banking/disburse).
         return $this->postJson('/banking/disburse', $payload, 60, ['x-request-source: ' . $requestSource]);
     }
 
@@ -1362,14 +1420,28 @@ final class SendraCentiivRampService
      */
     private function disburseViaDirectPay(array $payload, string $requestSource): array
     {
+        $signing = self::centiivPayoutSigningKeys();
         $cntJwt = trim((string) ($_ENV['CENTIIV_JWT'] ?? getenv('CENTIIV_JWT') ?: ''));
-        if ($cntJwt === '' || !str_starts_with($cntJwt, 'cnt-')) {
+        $hasBearer = $cntJwt !== '' && str_starts_with($cntJwt, 'cnt-');
+
+        if ($signing === null && !$hasBearer) {
             return [
                 'success' => false,
                 'http_code' => 0,
                 'data' => [],
                 'raw' => null,
-                'error' => 'CENTIIV_JWT (cnt-) not configured for Direct Pay disburse',
+                'error' => 'Centiiv payout auth not configured (set CENTIIV_PUBLIC_KEY + CENTIIV_SECRET_KEY, or CENTIIV_JWT cnt-)',
+            ];
+        }
+
+        $body = json_encode($payload, JSON_UNESCAPED_UNICODE);
+        if ($body === false) {
+            return [
+                'success' => false,
+                'http_code' => 0,
+                'data' => [],
+                'raw' => null,
+                'error' => 'Failed to encode disburse payload',
             ];
         }
 
@@ -1378,13 +1450,27 @@ final class SendraCentiivRampService
         $headers = [
             'Content-Type: application/json',
             'Accept: application/json',
-            'Authorization: Bearer ' . $cntJwt,
             'x-request-source: ' . $requestSource,
         ];
+
+        // HMAC replaces bearer for money-moving endpoints. Do not mix both.
+        if ($signing !== null) {
+            foreach (self::centiivPayoutSignedHeaders($body, $signing['public'], $signing['secret']) as $h) {
+                $headers[] = $h;
+            }
+        } else {
+            $headers[] = 'Authorization: Bearer ' . $cntJwt;
+            error_log(
+                'Sendra Centiiv disburse: bearer-only auth; set CENTIIV_PUBLIC_KEY + CENTIIV_SECRET_KEY '
+                . '(POST /wallet/transfer/credentials) before 28 Nov 2026'
+            );
+        }
+
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE),
+            // Must send the exact string that was HMAC-signed.
+            CURLOPT_POSTFIELDS => $body,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT => 60,
@@ -2815,12 +2901,41 @@ final class SendraCentiivRampService
     }
 
     /**
+     * Common NGN nicknames → Centiiv NIP codes.
+     * Checked before fuzzy name matching so short tokens like "first" / "paystack"
+     * do not land on the wrong bank (e.g. First Apple, Paystack Payment Limited).
+     *
+     * @return array<string, string>
+     */
+    public static function ngnBankAliasMap(): array
+    {
+        return [
+            // Paystack checkout VAs (Chowdeck, etc.) use TitanPaystack
+            'paystack' => '100039',
+            'paystacktitan' => '100039',
+            'titanpaystack' => '100039',
+            'paystackcheckout' => '100039',
+            'paystacktitantrust' => '100039',
+            // Distinct Paystack Payments entity
+            'paystackpayment' => '110006',
+            'paystackpayments' => '110006',
+            'paystackpaymentlimited' => '110006',
+            // First Bank — avoid matching First Apple / First* MFBs
+            'firstbank' => '000016',
+            'firstbankofnigeria' => '000016',
+            'fb' => '000016',
+            'fbn' => '000016',
+        ];
+    }
+
+    /**
      * @param list<array{code: string, name: string}> $banks
      */
     public static function resolveBankCode(string $userBankName, array $banks): ?string
     {
+        $compact = self::compactBankToken($userBankName);
         $needle = self::normBankToken($userBankName);
-        if ($needle === '') {
+        if ($compact === '' && $needle === '') {
             return null;
         }
 
@@ -2839,13 +2954,32 @@ final class SendraCentiivRampService
             'airtelmoney' => 'AIRTEL',
         ];
 
-        if (isset($specialBanks[$needle])) {
-            return $specialBanks[$needle];
+        foreach ([$compact, $needle] as $token) {
+            if ($token !== '' && isset($specialBanks[$token])) {
+                return $specialBanks[$token];
+            }
         }
         foreach ($specialBanks as $key => $code) {
-            if (str_contains($needle, $key)) {
+            if ($compact !== '' && str_contains($compact, $key)) {
                 return $code;
             }
+            if ($needle !== '' && str_contains($needle, $key)) {
+                return $code;
+            }
+        }
+
+        // NGN nickname → known NIP code (prefer exact alias over fuzzy substrings)
+        $ngnAliases = self::ngnBankAliasMap();
+        foreach ([$compact, $needle] as $token) {
+            if ($token === '' || !isset($ngnAliases[$token])) {
+                continue;
+            }
+            $aliased = self::normalizeCentiivBankCode($ngnAliases[$token]);
+            if (self::banksListHasCode($banks, $aliased)) {
+                return $aliased;
+            }
+            // Alias still returned when cache is stale/missing the row — Centiiv verify will confirm.
+            return $aliased;
         }
 
         $bestCode = null;
@@ -2855,14 +2989,14 @@ final class SendraCentiivRampService
             if ($hay === '') {
                 continue;
             }
-            if ($needle === $hay) {
+            if ($needle !== '' && $needle === $hay) {
                 return self::normalizeCentiivBankCode($b['code']);
             }
-            if (str_contains($hay, $needle) && strlen($needle) >= 3 && strlen($needle) > $bestLen) {
+            if ($needle !== '' && str_contains($hay, $needle) && strlen($needle) >= 3 && strlen($needle) > $bestLen) {
                 $bestCode = $b['code'];
                 $bestLen = strlen($needle);
             }
-            if (str_contains($needle, $hay) && strlen($hay) >= 3 && strlen($hay) > $bestLen) {
+            if ($needle !== '' && str_contains($needle, $hay) && strlen($hay) >= 3 && strlen($hay) > $bestLen) {
                 $bestCode = $b['code'];
                 $bestLen = strlen($hay);
             }
@@ -2873,6 +3007,21 @@ final class SendraCentiivRampService
         }
 
         return self::normalizeCentiivBankCode($bestCode);
+    }
+
+    /**
+     * @param list<array{code: string, name: string}> $banks
+     */
+    private static function banksListHasCode(array $banks, string $code): bool
+    {
+        $want = self::normalizeCentiivBankCode($code);
+        foreach ($banks as $b) {
+            if (self::normalizeCentiivBankCode((string) ($b['code'] ?? '')) === $want) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2889,10 +3038,18 @@ final class SendraCentiivRampService
         ];
     }
 
-    private static function normBankToken(string $s): string
+    /** Lowercase + strip spaces/hyphens/underscores (keeps words like "bank" for alias keys). */
+    private static function compactBankToken(string $s): string
     {
         $s = strtolower(trim($s));
-        $s = preg_replace('/\s+/', '', $s) ?? $s;
+        $s = preg_replace('/[\s\-_]+/', '', $s) ?? $s;
+
+        return $s;
+    }
+
+    private static function normBankToken(string $s): string
+    {
+        $s = self::compactBankToken($s);
         $s = str_replace(['bank', 'plc', 'ltd', 'limited', 'nigeria', 'ng'], '', $s);
 
         return $s;

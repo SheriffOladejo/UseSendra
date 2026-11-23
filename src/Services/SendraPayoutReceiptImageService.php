@@ -26,33 +26,25 @@ final class SendraPayoutReceiptImageService
     private const BRAND_G = 62;
     private const BRAND_B = 46;
 
-    /**
-     * @param list<array{label: string, time: string}> $timeline
-     */
-    private static function estimateHeight(
-        string $ref,
-        string $font,
-        int $innerW,
-        bool $includeTransactionFee = false
-    ): int {
+    private static function estimateHeight(string $ref, string $font, int $innerW): int
+    {
         $contentW = max(80, $innerW);
         $refLines = count(self::wrapToWidth($ref, $font, 12, $contentW - self::LABEL_COL_W - 8));
 
         $yy = 0;
-        $yy += 18;  // top
-        $yy += 36;  // logo
-        $yy += 28;  // title gap + title
-        $yy += 14;  // gap
-        $yy += self::HERO_H;
-        $yy += 22;  // after hero
-        $summaryRows = 2 + ($includeTransactionFee ? 1 : 0);
-        $yy += 28 + 36 * $summaryRows + 24; // transaction summary
-        $yy += 28 + 36 * 3 + 24; // receiver
-        $yy += 36 * 2 + 24 + $refLines * 26; // sender + ref
-        $yy += 30;  // date
-        $yy += 56;  // footer
+        $yy += 8;    // top pad
+        $yy += 34;   // logo
+        $yy += 24;   // after logo
+        $yy += 90;   // hero (label + amount + crypto line)
+        $yy += 28;   // after hero
+        $yy += 40;   // type row + rules
+        $yy += 28 + 36 * 2; // summary
+        $yy += 28 + 36 * 3; // bank
+        $yy += 20 + max(22, $refLines * 22) + 36; // ref + date
+        $yy += 28 + 180; // verify card (QR + padding)
+        $yy += 48;   // bottom pad so QR is not clipped
 
-        return max(844, $yy + 48);
+        return max(920, $yy);
     }
 
     /**
@@ -71,6 +63,16 @@ final class SendraPayoutReceiptImageService
             error_log('SendraPayoutReceiptImageService: HTML renderer failed, falling back to GD');
         }
 
+        return self::renderGdLayout($model, $isBuy ? 'buy' : 'sell');
+    }
+
+    /**
+     * @param array<string, mixed> $model
+     */
+    private static function renderGdLayout(array $model, string $kind): ?string
+    {
+        $isBuy = $kind === 'buy';
+
         if (!extension_loaded('gd')) {
             error_log('SendraPayoutReceiptImageService: PHP GD extension required');
 
@@ -85,43 +87,52 @@ final class SendraPayoutReceiptImageService
         }
         $fontBold = self::resolveFontBoldPath($font) ?? $font;
 
-        $bankName      = trim((string) ($model['bank_name']     ?? ''));
-        $accountName   = trim((string) ($model['account_name']  ?? ($model['recipient'] ?? '—')));
-        $accountNumber = trim((string) ($model['account_number'] ?? ''));
-        $senderName    = trim((string) ($model['sender_name']   ?? 'UseSendra LTD/Centiiv'));
+        $bankName      = trim((string) ($model['bank_name'] ?? '')) ?: '—';
+        $accountName   = trim((string) ($model['account_name'] ?? ($model['recipient'] ?? ''))) ?: '—';
+        $accountNumber = trim((string) ($model['account_number'] ?? '')) ?: '—';
 
         $tx        = (string) ($model['transaction_id'] ?? '—');
-        $when      = (string) ($model['completed_at']   ?? '');
-        $sessionId = trim((string) ($model['session_id']  ?? ''));
-        $bridge    = trim((string) ($model['bridge_note']  ?? ''));
+        $when      = trim((string) ($model['completed_at'] ?? ''));
+        $sessionId = trim((string) ($model['session_id'] ?? ''));
+        $bridge    = trim((string) ($model['bridge_note'] ?? ''));
 
         $amt = $model['amount_ngn'] ?? null;
         $fiatCurrency = SendraCentiivPayoutReceiptFactory::receiptFiatCurrency($model);
         $amountStr = is_numeric($amt)
-            ? self::formatFiatHeroAmount((float) $amt, $fiatCurrency)
+            ? SendraCentiivPayoutReceiptFactory::formatFiatReceiptAmount((float) $amt, $fiatCurrency)
             : '—';
 
-        $withdrawAsset = strtoupper(trim((string) ($model['withdraw_asset'] ?? 'USDC')));
-        $withdrawAmt   = $model['withdraw_amount'] ?? null;
-        $withdrawStr   = is_numeric($withdrawAmt)
-            ? self::formatCryptoAmount((float) $withdrawAmt, $withdrawAsset)
-            : ('— ' . $withdrawAsset);
-
-        $conversionRate = trim((string) ($model['conversion_rate'] ?? ''));
-        if ($conversionRate === '' && is_numeric($withdrawAmt) && is_numeric($amt) && (float) $withdrawAmt > 0) {
-            $fiatCurrency = SendraCentiivPayoutReceiptFactory::receiptFiatCurrency($model);
-            $conversionRate = SendraCentiivPayoutReceiptFactory::fiatCurrencySymbol($fiatCurrency)
-                . number_format((float) $amt / (float) $withdrawAmt, 2, '.', ',');
+        $cryptoAsset = strtoupper(trim((string) (
+            $isBuy ? ($model['receive_asset'] ?? $model['withdraw_asset'] ?? 'USDC')
+                   : ($model['withdraw_asset'] ?? 'USDC')
+        )));
+        if ($cryptoAsset === '') {
+            $cryptoAsset = 'USDC';
         }
-        $conversionRate = self::conversionRateNgnOnly($conversionRate);
+        $cryptoAmt = $isBuy
+            ? ($model['receive_amount'] ?? $model['withdraw_amount'] ?? null)
+            : ($model['withdraw_amount'] ?? null);
+        $cryptoStr = is_numeric($cryptoAmt)
+            ? self::formatCryptoAmount((float) $cryptoAmt, $cryptoAsset)
+            : ('— ' . $cryptoAsset);
 
-        $transactionFeeStr = SendraCentiivPayoutReceiptFactory::formatTransactionFeeDisplay($model) ?? '';
-        $hasTransactionFee = $transactionFeeStr !== '';
+        $conversionRate = SendraReceiptVerificationService::rateWithAsset(
+            trim((string) ($model['conversion_rate'] ?? '')),
+            $cryptoAsset,
+            $amt,
+            $cryptoAmt,
+            $fiatCurrency
+        );
 
-        $innerW   = self::WIDTH - self::PAD * 2;
+        $feeStr = SendraCentiivPayoutReceiptFactory::formatTransactionFeeDisplay($model);
+        if ($feeStr === null || $feeStr === '') {
+            $feeStr = 'Free';
+        }
+
+        $innerW = self::WIDTH - self::PAD * 2;
         $whenDisp = $when !== ''
             ? $when
-            : SendraCentiivPayoutReceiptFactory::formatReceiptNow('M d, Y g:i A');
+            : SendraCentiivPayoutReceiptFactory::formatReceiptNow('j M Y, g:i A T');
 
         $refValue = trim((string) ($model['display_reference'] ?? ''));
         if ($refValue === '') {
@@ -131,116 +142,123 @@ final class SendraPayoutReceiptImageService
             }
         }
 
-        $height = self::estimateHeight($refValue, $font, $innerW, $hasTransactionFee);
+        $verifyModel = array_merge($model, [
+            'display_reference' => $refValue,
+            'completed_at' => $whenDisp,
+            'conversion_rate' => $conversionRate,
+            'withdraw_asset' => $cryptoAsset,
+            'withdraw_amount' => $cryptoAmt,
+            'receive_asset' => $cryptoAsset,
+            'receive_amount' => $cryptoAmt,
+            'bank_name' => $bankName,
+            'account_name' => $accountName,
+            'account_number' => $accountNumber,
+        ]);
+        $verify = SendraReceiptVerificationService::buildForReceiptModel($verifyModel, $isBuy ? 'buy' : 'sell');
+        $qrPath = SendraReceiptVerificationService::renderQrToTempFile($verify['url'], 360);
 
+        $height = self::estimateHeight($refValue, $font, $innerW);
         $im = imagecreatetruecolor(self::WIDTH, $height);
         if ($im === false) {
+            if ($qrPath !== null) {
+                @unlink($qrPath);
+            }
+
             return null;
         }
 
         imagealphablending($im, true);
         imagesavealpha($im, true);
 
-        $cBg         = self::color($im, 255, 255, 255);
-        $cBrand      = self::color($im, self::BRAND_R, self::BRAND_G, self::BRAND_B);
-        $cHeading    = self::color($im, 18,  25,  35);
-        $cLabel      = self::color($im, 110, 118, 128);
-        $cDivider    = self::color($im, 196, 204, 212);
-        $cWhite      = self::color($im, 255, 255, 255);
-        $cHeroLabel  = self::color($im, 184, 212, 203);
-        $cLogoTeal   = self::color($im, 46,  178, 140);
-        $cPattern    = imagecolorallocatealpha($im, 255, 255, 255, 108);
+        $cBg      = self::color($im, 243, 244, 246);
+        $cBrand   = self::color($im, self::BRAND_R, self::BRAND_G, self::BRAND_B);
+        $cHeading = self::color($im, 18, 25, 35);
+        $cLabel   = self::color($im, 139, 147, 161);
+        $cValue   = self::color($im, 18, 25, 35);
+        $cMuted   = self::color($im, 75, 85, 99);
+        $cDivider = self::color($im, 229, 231, 235);
+        $cVerify  = self::color($im, 235, 236, 238);
+        $cLogoTeal = self::color($im, 46, 178, 140);
+        $cBuyBg   = self::color($im, 232, 246, 238);
+        $cBuyFg   = self::color($im, 26, 122, 69);
+        $cSellBg  = self::color($im, 252, 232, 220);
+        $cSellFg  = self::color($im, 196, 92, 40);
 
         imagefilledrectangle($im, 0, 0, self::WIDTH, $height, $cBg);
+        self::drawReceiptNoiseTexture($im);
 
-        $ix = self::PAD;
-        $iw = $innerW;
-        $yy = 16.0;
+        $ix = self::PAD + 8;
+        $iw = self::WIDTH - $ix * 2;
+        $yy = 8.0;
 
-        // ── Logo (wordmark image only — no separate text) ───────────────────
-        $markH  = 36;
-        $markW  = self::sendraLogoWidthForHeight($markH);
-        $logoX  = (int) ((self::WIDTH - $markW) / 2);
-        $markTop = (int) $yy;
-        if (self::drawSendraLogoImage($im, $logoX, $markTop, $markH) === null) {
-            self::drawSendraLogoMark($im, $logoX, $markTop, 24, $cLogoTeal, $cBrand);
-            $markW = 24;
+        $markH = 34;
+        $markW = self::sendraLogoWidthForHeight($markH);
+        $logoX = (int) ((self::WIDTH - $markW) / 2);
+        $logoTop = (int) $yy;
+        if (self::drawSendraLogoImage($im, $logoX, $logoTop, $markH) === null) {
+            self::drawSendraLogoMark($im, $logoX, $logoTop, 24, $cLogoTeal, $cBrand);
         }
-        $yy += $markH + 12;
 
-        $receiptTitle = $isBuy ? 'Buy receipt' : 'Withdrawal receipt';
-        $heroLabel    = $isBuy ? 'You paid:' : 'You withdrew:';
-        $cryptoRowLbl = $isBuy ? 'Crypto received:' : 'Amount (USD):';
-        $recvSection  = $isBuy ? 'Payment account (deposit)' : "Receiver's details";
+        $heroLabel = $isBuy ? 'You paid' : 'You withdrew';
+        $cryptoPrefix = $isBuy ? 'You received' : 'From';
+        $bankSection = $isBuy ? 'Paid to (deposit account)' : 'Sent to (withdrawal account)';
 
-        // ── Title ────────────────────────────────────────────────────────────
-        self::ttfCenter($im, $fontBold, 20, $cBrand, (int) (self::WIDTH / 2), (int) ($yy + 18), $receiptTitle);
-        $yy += 34;
-
-        // ── Hero card ────────────────────────────────────────────────────────
-        $cardX1 = self::PAD;
-        $cardY1 = (int) $yy;
-        $cardX2 = self::WIDTH - self::PAD;
-        $cardY2 = $cardY1 + self::HERO_H;
-
-        self::filledRoundRect($im, $cardX1, $cardY1, $cardX2, $cardY2, self::HERO_RADIUS, $cBrand);
-        self::drawHeroPattern($im, $cardX1, $cardY1, $cardX2, $cardY2, $cPattern);
-
-        self::ttfCenter($im, $font, 12, $cHeroLabel, (int) (self::WIDTH / 2), $cardY1 + 30, $heroLabel);
-
-        $heroSize = strlen($amountStr) > 12 ? 34 : 40;
-        self::ttfCenter($im, $fontBold, (float) $heroSize, $cWhite, (int) (self::WIDTH / 2), $cardY2 - 22, $amountStr);
-
-        $yy += self::HERO_H + 32;
-
-        // ── Transaction summary ────────────────────────────────────────────
-        self::ttf($im, $fontBold, 14, $cHeading, $ix, (int) $yy, 'Transaction summary');
-        $yy += 28;
-
-        $yy = (float) self::kvRowWithIcon(
-            $im, $font, $fontBold, $ix, (int) $yy, $iw,
-            $cryptoRowLbl, $withdrawStr, $cLabel, $cBrand, $withdrawAsset
+        // Keep "You paid/withdrew" optically centered between logo and amount.
+        // Logo PNG has transparent bottom padding, so use optical bottom (~logoTop+25).
+        $logoOpticalBottom = $logoTop + 26;
+        $heroSize = strlen($amountStr) > 13 ? 34 : 40;
+        $labelBaseline = $logoOpticalBottom + 24; // more air under logo wordmark
+        $amountBaseline = $labelBaseline + 48;    // clear gap under label before big amount
+        self::ttfCenter($im, $font, 14, $cLabel, (int) (self::WIDTH / 2), $labelBaseline, $heroLabel);
+        self::ttfCenter($im, $fontBold, (float) $heroSize, $cBrand, (int) (self::WIDTH / 2), $amountBaseline, $amountStr);
+        $yy = (float) ($amountBaseline + 38);
+        $yy = (float) self::drawCenteredCryptoLine(
+            $im, $font, $fontBold, (int) $yy, $cryptoPrefix, $cryptoStr, $cryptoAsset, $cMuted, $cValue
         );
-        $yy = (float) self::kvRow(
+        $yy += 22;
+
+        self::solidHLine($im, $ix, (int) $yy, $ix + $iw, $cDivider);
+        $yy += 22;
+        $yy = (float) self::kvRowWithBadge(
             $im, $font, $fontBold, $ix, (int) $yy, $iw,
-            'Conversion rate:', $conversionRate, $cLabel, $cBrand
+            'Transaction type',
+            $isBuy ? '✓ buy' : '✓ sell',
+            $cLabel,
+            $isBuy ? $cBuyBg : $cSellBg,
+            $isBuy ? $cBuyFg : $cSellFg
         );
-        if ($hasTransactionFee) {
-            $yy = (float) self::kvRow(
-                $im, $font, $fontBold, $ix, (int) $yy, $iw,
-                'Transaction fees:', $transactionFeeStr, $cLabel, $cBrand
-            );
+        $yy += 8;
+
+        self::solidHLine($im, $ix, (int) $yy, $ix + $iw, $cDivider);
+        $yy += 20;
+        self::ttf($im, $fontBold, 13, $cHeading, $ix, (int) $yy, 'Transaction summary');
+        $yy += 26;
+        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Rate', $conversionRate, $cLabel, $cValue);
+        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Transaction fee', $feeStr, $cLabel, $cValue);
+        $yy += 6;
+
+        self::solidHLine($im, $ix, (int) $yy, $ix + $iw, $cDivider);
+        $yy += 20;
+        self::ttf($im, $fontBold, 13, $cHeading, $ix, (int) $yy, $bankSection);
+        $yy += 26;
+        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Bank', $bankName, $cLabel, $cValue);
+        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Account name', $accountName, $cLabel, $cValue);
+        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Account number', $accountNumber, $cLabel, $cValue);
+        $yy += 6;
+
+        self::solidHLine($im, $ix, (int) $yy, $ix + $iw, $cDivider);
+        $yy += 20;
+        $yy = (float) self::kvRowWrapped($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Reference', $refValue, $cLabel, $cValue);
+        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Date', $whenDisp, $cLabel, $cValue);
+        $yy += 18;
+
+        self::drawVerifyCard(
+            $im, $font, $fontBold, $ix, (int) $yy, $iw, $cVerify, $cHeading, $cMuted, $qrPath
+        );
+
+        if ($qrPath !== null) {
+            @unlink($qrPath);
         }
-        self::dottedHLine($im, $ix, (int) $yy, $ix + $iw, $cDivider);
-        $yy += 24;
-
-        // ── Bank / payment account ─────────────────────────────────────────
-        self::ttf($im, $fontBold, 14, $cHeading, $ix, (int) $yy, $recvSection);
-        $yy += 28;
-
-        $bn  = $bankName      !== '' ? $bankName      : '—';
-        $an  = $accountName   !== '' ? $accountName   : '—';
-        $acn = $accountNumber !== '' ? $accountNumber : '—';
-
-        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Bank Name', self::displayBankName($bn), $cLabel, $cBrand);
-        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Account name:', self::displayPersonName($an), $cLabel, $cBrand);
-        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Account number:', $acn, $cLabel, $cBrand);
-        self::dottedHLine($im, $ix, (int) $yy, $ix + $iw, $cDivider);
-        $yy += 24;
-
-        if (!$isBuy) {
-            $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Sender:', $senderName !== '' ? $senderName : SendraCentiivPayoutReceiptFactory::resolveReceiptSenderLabel(false), $cLabel, $cBrand);
-        }
-        $refLabel = $isBuy ? 'Order reference:' : 'Reference:';
-        $yy = (float) self::kvRowWrapped($im, $font, $fontBold, $ix, (int) $yy, $iw, $refLabel, $refValue, $cLabel, $cBrand);
-        self::dottedHLine($im, $ix, (int) $yy, $ix + $iw, $cDivider);
-        $yy += 24;
-
-        $yy = (float) self::kvRow($im, $font, $fontBold, $ix, (int) $yy, $iw, 'Date:', $whenDisp, $cLabel, $cBrand);
-
-        $footerY1 = $height - 52;
-        self::ttfCenter($im, $fontBold, 11, $cBrand, (int) (self::WIDTH / 2), $footerY1, 'THANK YOU FOR CHOOSING');
-        self::ttfCenter($im, $fontBold, 11, $cBrand, (int) (self::WIDTH / 2), $footerY1 + 18, 'SENDRA!!');
 
         $path = sys_get_temp_dir() . '/sendra_payout_receipt_' . bin2hex(random_bytes(8)) . '.png';
         if (!imagepng($im, $path, 6)) {
@@ -266,16 +284,13 @@ final class SendraPayoutReceiptImageService
             error_log('SendraPayoutReceiptImageService: buy HTML renderer failed, falling back to GD');
         }
 
-        $mapped = array_merge($model, [
+        return self::renderGdLayout(array_merge($model, [
             'receipt_kind' => 'buy',
             'withdraw_asset' => $model['receive_asset'] ?? 'USDC',
             'withdraw_amount' => $model['receive_amount'] ?? null,
-            'sender_name' => '',
-            'bridge_note' => trim((string) ($model['oneclick_reference'] ?? '')),
-            'session_id' => '',
-        ]);
-
-        return self::renderToTempFile($mapped);
+            'receive_asset' => $model['receive_asset'] ?? 'USDC',
+            'receive_amount' => $model['receive_amount'] ?? null,
+        ]), 'buy');
     }
 
     /**
@@ -721,6 +736,171 @@ final class SendraPayoutReceiptImageService
         }
     }
 
+    private static function solidHLine(\GdImage $im, int $x1, int $y, int $x2, int $color): void
+    {
+        imageline($im, $x1, $y, $x2, $y, $color);
+    }
+
+    private static function drawNoiseBackground(\GdImage $im, int $cNoise): void
+    {
+        self::drawReceiptNoiseTexture($im);
+        unset($cNoise);
+    }
+
+    /** Tile/cover the receipt with assets/images/receipt-noise.png over the light base fill. */
+    private static function drawReceiptNoiseTexture(\GdImage $im): void
+    {
+        $path = dirname(__DIR__, 2) . '/assets/images/receipt-noise.png';
+        if (!is_readable($path)) {
+            return;
+        }
+        $src = @imagecreatefrompng($path);
+        if ($src === false) {
+            return;
+        }
+        imagesavealpha($src, true);
+        $sw = imagesx($src);
+        $sh = imagesy($src);
+        $dw = imagesx($im);
+        $dh = imagesy($im);
+        if ($sw < 1 || $sh < 1 || $dw < 1 || $dh < 1) {
+            imagedestroy($src);
+
+            return;
+        }
+
+        // Cover the receipt canvas while preserving aspect ratio.
+        $scale = max($dw / $sw, $dh / $sh);
+        $tw = max(1, (int) ceil($sw * $scale));
+        $th = max(1, (int) ceil($sh * $scale));
+        $scaled = imagecreatetruecolor($tw, $th);
+        if ($scaled === false) {
+            imagedestroy($src);
+
+            return;
+        }
+        imagealphablending($scaled, false);
+        imagesavealpha($scaled, true);
+        $transparent = imagecolorallocatealpha($scaled, 0, 0, 0, 127);
+        imagefill($scaled, 0, 0, $transparent);
+        imagealphablending($scaled, true);
+        imagecopyresampled($scaled, $src, 0, 0, 0, 0, $tw, $th, $sw, $sh);
+        imagedestroy($src);
+
+        $ox = (int) (($dw - $tw) / 2);
+        $oy = (int) (($dh - $th) / 2);
+        // True alpha composite: the asset is a dark grain with transparency.
+        imagealphablending($im, true);
+        imagecopy($im, $scaled, $ox, $oy, 0, 0, $tw, $th);
+        imagedestroy($scaled);
+    }
+
+    private static function drawCenteredCryptoLine(
+        \GdImage $im,
+        string $font,
+        string $fontBold,
+        int $yy,
+        string $prefix,
+        string $cryptoStr,
+        string $asset,
+        int $cPrefix,
+        int $cValue
+    ): int {
+        $prefixSize = 13.0;
+        $valueSize = 13.0;
+        $iconR = 8;
+        $gap = 6;
+        $prefixW = self::textPixelWidth($font, $prefixSize, $prefix);
+        $valueW = self::textPixelWidth($fontBold, $valueSize, $cryptoStr);
+        $totalW = $prefixW + $gap + ($iconR * 2) + $gap + $valueW;
+        $x = (int) ((self::WIDTH - $totalW) / 2);
+        self::ttf($im, $font, $prefixSize, $cPrefix, $x, $yy, $prefix);
+        $iconCx = $x + $prefixW + $gap + $iconR;
+        $iconCy = (int) ($yy - (int) ($valueSize * 0.35));
+        self::drawCryptoAssetIcon($im, $iconCx, $iconCy, $iconR, $asset);
+        self::ttf($im, $fontBold, $valueSize, $cValue, $iconCx + $iconR + $gap, $yy, $cryptoStr);
+
+        return $yy + 8;
+    }
+
+    private static function kvRowWithBadge(
+        \GdImage $im,
+        string $font,
+        string $fontBold,
+        int $x,
+        int $yy,
+        int $w,
+        string $k,
+        string $badgeText,
+        int $cK,
+        int $cBadgeBg,
+        int $cBadgeFg
+    ): int {
+        self::ttf($im, $font, 13, $cK, $x, $yy, $k);
+        $padX = 10;
+        $padY = 5;
+        $tw = self::textPixelWidth($fontBold, 12, $badgeText);
+        $bw = $tw + $padX * 2;
+        $bh = 22;
+        $bx2 = $x + $w;
+        $bx1 = $bx2 - $bw;
+        $by1 = $yy - 15;
+        $by2 = $by1 + $bh;
+        self::filledRoundRect($im, $bx1, $by1, $bx2, $by2, 11, $cBadgeBg);
+        self::ttf($im, $fontBold, 12, $cBadgeFg, $bx1 + $padX, $by1 + 16, $badgeText);
+
+        return $yy + 20;
+    }
+
+    private static function drawVerifyCard(
+        \GdImage $im,
+        string $font,
+        string $fontBold,
+        int $x,
+        int $yy,
+        int $w,
+        int $cBg,
+        int $cTitle,
+        int $cText,
+        ?string $qrPath
+    ): void {
+        $h = 168;
+        self::filledRoundRect($im, $x, $yy, $x + $w, $yy + $h, 14, $cBg);
+        $qrSize = 140;
+        $qrX = $x + 10;
+        $qrY = $yy + (int) (($h - $qrSize) / 2);
+        // Keep QR fully inside the card (and canvas).
+        if ($qrPath !== null && is_readable($qrPath)) {
+            $src = @imagecreatefrompng($qrPath);
+            if ($src !== false) {
+                $dest = imagecreatetruecolor($qrSize, $qrSize);
+                if ($dest !== false) {
+                    $white = imagecolorallocate($dest, 255, 255, 255);
+                    imagefilledrectangle($dest, 0, 0, $qrSize, $qrSize, $white);
+                    imagecopyresampled($dest, $src, 0, 0, 0, 0, $qrSize, $qrSize, imagesx($src), imagesy($src));
+                    imagecopy($im, $dest, $qrX, $qrY, 0, 0, $qrSize, $qrSize);
+                    imagedestroy($dest);
+                }
+                imagedestroy($src);
+            }
+        }
+
+        $textX = $qrX + $qrSize + 10;
+        $textW = max(64, ($x + $w) - $textX - 10);
+        self::ttf($im, $fontBold, 13, $cTitle, $textX, $yy + 44, 'Verify this receipt');
+        $lines = self::wrapToWidth(
+            'Scan, or visit usesendra.com/verify to confirm the amount and status.',
+            $font,
+            11,
+            $textW
+        );
+        $ly = $yy + 64;
+        foreach ($lines as $line) {
+            self::ttf($im, $font, 11, $cText, $textX, $ly, $line);
+            $ly += 15;
+        }
+    }
+
     private static function conversionRateNgnOnly(string $value): string
     {
         $value = trim($value);
@@ -748,7 +928,7 @@ final class SendraPayoutReceiptImageService
             return $numPart . ' ' . $symbol;
         }
 
-        return $symbol . ' ' . $numPart;
+        return $symbol . $numPart;
     }
 
     /** @deprecated Use formatFiatHeroAmount() */
@@ -759,7 +939,7 @@ final class SendraPayoutReceiptImageService
             ? number_format($ngn, 0, '.', ',')
             : number_format($ngn, 2, '.', ',');
 
-        return '₦ ' . $numPart;
+        return '₦' . $numPart;
     }
 
     private static function formatCryptoAmount(float $amount, string $asset): string
@@ -793,21 +973,15 @@ final class SendraPayoutReceiptImageService
     private static function displayBankName(string $name): string
     {
         $name = trim($name);
-        if ($name === '' || $name === '—') {
-            return '—';
-        }
 
-        return strtoupper($name);
+        return $name === '' ? '—' : $name;
     }
 
     private static function displayPersonName(string $name): string
     {
         $name = trim($name);
-        if ($name === '' || $name === '—') {
-            return '—';
-        }
 
-        return strtoupper($name);
+        return $name === '' ? '—' : $name;
     }
 
     private static function sendraLogoWidthForHeight(int $targetH): int

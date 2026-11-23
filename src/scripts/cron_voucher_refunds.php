@@ -30,6 +30,8 @@ $service = new \App\Services\SendraVoucherService(
     $whatsapp,
     $userModel,
     new \AptosV2\Support\AptosServiceClient(),
+    new \AptosV2\Support\StellarServiceClient(),
+    new \AptosV2\Support\ArcServiceClient(),
 );
 
 if (!$service->isEscrowConfigured()) {

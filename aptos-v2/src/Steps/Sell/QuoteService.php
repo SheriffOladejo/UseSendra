@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AptosV2\Steps\Sell;
 
+use App\Services\SendraBoundlessPayRampService;
 use App\Services\SendraCentiivRampService;
 use App\Services\SendraOfframpBridge;
 use App\Services\SendraOneClickService;
@@ -30,6 +31,12 @@ final class QuoteService
     ): bool {
         $asset = (string) ($ctx['asset'] ?? '');
         $chain = strtolower((string) ($ctx['wallet_chain'] ?? 'aptos'));
+        $fiat = strtoupper((string) ($ctx['fiat'] ?? 'NGN'));
+
+        // XOF via BoundlessPay: Centiiv USDC/USDT→NGN, then BoundlessPay NGN→XOF MoMo.
+        if ($fiat === 'XOF' && SendraBoundlessPayRampService::isXofRail()) {
+            return $this->applyBoundlessPayXofCompositeQuote($from, $userRow, $ctx, $agg);
+        }
 
         if ($chain === 'arc') {
             return $this->applyArcDirectQuote($from, $ctx, $agg);
@@ -250,7 +257,7 @@ final class QuoteService
             return false;
         }
 
-        $refundAptos = trim((string) ($userRow['aptos_address'] ?? ''));
+        $refundAptos = (string) (\AptosV2\Support\AptosAddress::activeFromUser($userRow) ?? '');
         if ($refundAptos === '') {
             $this->whatsapp->sendMessage($from, '❌ Missing Aptos address. Contact support.');
 
@@ -317,6 +324,111 @@ final class QuoteService
         $ctx['sendra_quoted_receive_ngn'] = $grossFiat;
         $ctx['rate_ngn_per_usdc'] = $rate;
         $ctx['rate_display'] = $rate > 0 ? ($sym . number_format($rate, 2, '.', ',') . ' / USDC') : '';
+
+        return true;
+    }
+
+    /**
+     * Composite XOF quote: Centiiv crypto→NGN, then BoundlessPay NGN→XOF MoMo.
+     *
+     * @param array<string, mixed> $userRow
+     * @param array<string, mixed> $ctx
+     */
+    /**
+     * BoundlessPay XOF: size NGN to fund via temporary VA checkout (no Centiiv).
+     * - Fixed XOF target → reverse-quote NGN
+     * - Crypto amount hint → indicative USDC→NGN, then NGN→XOF quote
+     */
+    private function applyBoundlessPayXofCompositeQuote(
+        string $from,
+        array $userRow,
+        array &$ctx,
+        SendraCentiivRampService $agg
+    ): bool {
+        unset($userRow, $agg); // Centiiv not used for BoundlessPay XOF funding.
+        $country = strtoupper((string) ($ctx['xof_country'] ?? ''));
+        if ($country === '') {
+            $acct = preg_replace('/\D/', '', (string) ($ctx['preset_account'] ?? $ctx['account_number'] ?? '')) ?? '';
+            $country = (string) (\AptosV2\Support\XofCorridorCatalog::countryCodeFromPhone($acct) ?? 'TG');
+        }
+
+        $targetXof = (float) ($ctx['target_receive_ngn'] ?? 0); // misnamed: XOF target when fiat=XOF
+        $cryptoAmount = (float) ($ctx['crypto_amount'] ?? 0);
+        $asset = strtoupper((string) ($ctx['asset'] ?? 'USDC'));
+        $ngnGross = 0.0;
+
+        if ($targetXof >= 1) {
+            $sized = SendraBoundlessPayRampService::estimateNgnForXofPayout($country, $targetXof, 'MobileMoney:XOF');
+            if (empty($sized['success'])) {
+                $err = (string) ($sized['error'] ?? 'Could not size NGN for XOF');
+                error_log("BoundlessPay XOF size failed for {$from} {$country}: {$err}");
+                $this->whatsapp->sendMessage($from, "❌ Could not price this XOF MoMo payout right now.\n\n{$err}\n\nTry again shortly.");
+
+                return false;
+            }
+            $ngnGross = (float) ($sized['ngn_amount'] ?? 0);
+            $xofOut = (float) ($sized['xof_amount'] ?? $targetXof);
+            $bpFee = (float) ($sized['fee'] ?? 0);
+            $bpRate = (float) ($sized['rate'] ?? 0);
+            $quoteId = (string) ($sized['quote_id'] ?? '');
+        } else {
+            if ($cryptoAmount < 0.01) {
+                $this->whatsapp->sendMessage($from, '⚠️ Something went wrong with your order. Type *sell* to start again.');
+
+                return false;
+            }
+            $indicative = SendraBoundlessPayRampService::indicativeUsdcToNgn($cryptoAmount);
+            if ($indicative === null || $indicative < 100) {
+                $this->whatsapp->sendMessage($from, "❌ No NGN rate available right now.\n\nTry again shortly.");
+
+                return false;
+            }
+            $ngnGross = $indicative;
+            $bpQuote = SendraBoundlessPayRampService::quoteXofTransfer(
+                'NGN',
+                $country,
+                SendraBoundlessPayRampService::decimalAmount($ngnGross),
+                'MobileMoney:XOF'
+            );
+            if (empty($bpQuote['success'])) {
+                $err = (string) ($bpQuote['error'] ?? 'BoundlessPay quote failed');
+                error_log("BoundlessPay XOF quote failed for {$from} {$country}: {$err}");
+                $this->whatsapp->sendMessage($from, "❌ Could not price this XOF MoMo payout right now.\n\n{$err}\n\nTry again shortly.");
+
+                return false;
+            }
+            $xofOut = (float) ($bpQuote['destination_amount'] ?? 0);
+            $bpFee = (float) ($bpQuote['fee'] ?? 0);
+            $bpRate = (float) ($bpQuote['rate'] ?? 0);
+            $quoteId = (string) ($bpQuote['quote_id'] ?? '');
+        }
+
+        if ($ngnGross < 100 || $xofOut <= 0) {
+            $this->whatsapp->sendMessage($from, "❌ No XOF payout rate available right now.\n\nTry again shortly.");
+
+            return false;
+        }
+
+        $sym = SendraCentiivRampService::currencySymbol('XOF');
+        $ctx['is_direct_payout'] = true;
+        $ctx['payout_rail'] = 'boundlesspay';
+        $ctx['funding_rail'] = 'boundlesspay_va';
+        $ctx['xof_country'] = $country;
+        $ctx['receive_ngn_display'] = number_format($xofOut, 0, '.', ',');
+        $ctx['sendra_quoted_receive_ngn'] = $xofOut; // destination XOF
+        $ctx['boundlesspay_quote_id'] = $quoteId;
+        $ctx['boundlesspay_ngn_amount'] = $ngnGross;
+        $ctx['boundlesspay_fee_ngn'] = $bpFee;
+        $ctx['boundlesspay_rate'] = $bpRate;
+        $ctx['boundlesspay_xof_amount'] = $xofOut;
+        $rateUsdc = $cryptoAmount > 0 ? $xofOut / $cryptoAmount : 0.0;
+        $ctx['rate_ngn_per_usdc'] = $rateUsdc;
+        $ctx['rate_display'] = $rateUsdc > 0
+            ? ($sym . number_format($rateUsdc, 2, '.', ',') . ' / ' . $asset)
+            : ('₦' . number_format($ngnGross / max($xofOut, 1e-9), 2, '.', ',') . ' / XOF');
+        $ctx['fee_hint'] = $bpFee > 0
+            ? ('Payout fee ≈ ₦' . number_format($bpFee, 2, '.', ','))
+            : '';
 
         return true;
     }

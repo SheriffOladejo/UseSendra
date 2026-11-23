@@ -25,19 +25,33 @@ final class BankStep extends AbstractStep
         $cleanMsg = trim($ctx->message);
 
         if ($fiat === 'XOF') {
+            /** @var ExecutionService $executor */
+            $executor = $ctx->services->get('sell_execution');
+
+            // Phone + network already collected (e.g. send 5 usdc to 228… → network → wallet)
+            $presetAccount = preg_replace('/\D/', '', (string) $ctx->stateValue('preset_account', '')) ?? '';
+            $presetNetwork = trim((string) $ctx->stateValue('bank_code', ''));
+            $walletButtons = ['sell_wallet_stellar', 'sell_wallet_arc', 'sell_wallet_aptos'];
+            $justPickedWallet = in_array($ctx->messageLower, $walletButtons, true)
+                || in_array($ctx->messageLower, ['stellar', 'arc', 'aptos'], true);
+
+            if ($presetAccount !== '' && $presetNetwork !== '' && ($justPickedWallet || $cleanMsg === '' || $cleanMsg === $presetAccount)) {
+                return $executor->finalizeBankAndQueuePin($ctx, $presetAccount, $presetNetwork);
+            }
+
             if (preg_match('/^(\d{8,15})(?:\s+(.+))?$/u', $cleanMsg, $m)) {
                 $accountNumber = $m[1];
                 $networkGuess = !empty($m[2]) ? trim($m[2]) : (string) $ctx->stateValue('bank_code', 'MTN');
 
-                /** @var ExecutionService $executor */
-                $executor = $ctx->services->get('sell_execution');
-
                 return $executor->finalizeBankAndQueuePin($ctx, $accountNumber, $networkGuess);
             }
 
+            $example = \AptosV2\Support\XofCorridorCatalog::examplePhone(
+                (string) $ctx->stateValue('xof_country', 'TG')
+            );
             $this->reply(
                 $ctx,
-                "Enter your MoMo phone number (8–15 digits, with country code).\nExample: `22890123456`\n\nType *cancel* to stop."
+                "Enter your MoMo phone number (8–15 digits, with country code).\nExample: `{$example}`\n\nType *cancel* to stop."
             );
 
             return StepResult::stay(['action' => 'sell_bank_format']);

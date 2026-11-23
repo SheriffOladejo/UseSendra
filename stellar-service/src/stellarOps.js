@@ -6,6 +6,7 @@ import {
   Address,
   Keypair,
   Networks,
+  Memo,
   Operation,
   TransactionBuilder,
   authorizeEntry,
@@ -14,6 +15,28 @@ import {
   rpc,
   xdr,
 } from '@stellar/stellar-sdk';
+
+/** @param {{ type?: string, value?: string }|null|undefined} memoSpec */
+function stellarMemoFromSpec(memoSpec) {
+  if (!memoSpec || typeof memoSpec !== 'object') return null;
+  const type = String(memoSpec.type || '').toLowerCase();
+  const value = String(memoSpec.value || '').trim();
+  if (!value) return null;
+  if (type === 'id') {
+    if (!/^\d{1,20}$/.test(value)) {
+      throw new Error('Invalid memo id');
+    }
+    return Memo.id(value);
+  }
+  if (type === 'text') {
+    const buf = Buffer.from(value, 'utf8');
+    if (buf.length === 0 || buf.length > 28) {
+      throw new Error('Memo text must be 1–28 bytes');
+    }
+    return Memo.text(value);
+  }
+  throw new Error(`Unsupported memo type: ${type}`);
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -216,17 +239,19 @@ function bumpAndSign(assembled, sim, operatorKp) {
   return prepared;
 }
 
-async function submitInvoke(buildOp, signers) {
+async function submitInvoke(buildOp, signers, memoSpec = null) {
   const srv = server();
   const opKp = signers.operator;
   const account = await srv.getAccount(opKp.publicKey());
-  const tx = new TransactionBuilder(account, {
+  const memo = stellarMemoFromSpec(memoSpec);
+  let builder = new TransactionBuilder(account, {
     fee: '100000',
     networkPassphrase: passphrase(),
-  })
-    .addOperation(buildOp())
-    .setTimeout(90)
-    .build();
+  }).addOperation(buildOp());
+  if (memo) {
+    builder = builder.addMemo(memo);
+  }
+  const tx = builder.setTimeout(90).build();
 
   const sim = await srv.simulateTransaction(tx);
   if (rpc.Api.isSimulationError(sim)) {
@@ -409,11 +434,12 @@ export async function poolTransferToC({ destC, amount, currency }) {
   return { tx_hash: hash, explorer_url: explorerTx(hash) };
 }
 
-export async function gaslessTransfer({ cAddress, userSecret, dest, amount, currency }) {
+export async function gaslessTransfer({ cAddress, userSecret, dest, amount, currency, memoType, memo }) {
   const opKp = operatorKeypair();
   const userKp = Keypair.fromSecret(userSecret);
   const sac = sacForCurrency(currency);
   const stroops = amountToStroops(amount);
+  const memoSpec = memo ? { type: memoType || 'text', value: memo } : null;
 
   const { hash } = await submitInvoke(
     () =>
@@ -427,7 +453,110 @@ export async function gaslessTransfer({ cAddress, userSecret, dest, amount, curr
         ],
       }),
     { operator: opKp, user: userKp, byAddress: { [cAddress]: userKp } },
+    memoSpec,
   );
 
   return { tx_hash: hash, explorer_url: explorerTx(hash) };
+}
+
+/**
+ * Allowed OZ Smart Account WASM hashes for passkey CreateContractV2.
+ * Override with STELLAR_PASSKEY_ACCOUNT_WASM_HASHES (comma-separated hex).
+ */
+export function passkeyAccountWasmAllowlist() {
+  const raw = (process.env.STELLAR_PASSKEY_ACCOUNT_WASM_HASHES || '').trim();
+  if (raw) {
+    return new Set(
+      raw
+        .split(',')
+        .map((h) => h.trim().toLowerCase().replace(/^0x/, ''))
+        .filter(Boolean),
+    );
+  }
+  // stellar-accounts v0.8.0 (canonical smart-account-kit default)
+  return new Set(['c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1']);
+}
+
+function assertPasskeyHostFunctionAllowed(func) {
+  const name = func.switch().name;
+  if (name === 'hostFunctionTypeCreateContractV2') {
+    const deploy = func.createContractV2();
+    const executable = deploy.executable();
+    if (executable.switch().name !== 'contractExecutableWasm') {
+      throw new Error('Passkey deploy executable must be WASM');
+    }
+    const hash = Buffer.from(executable.wasmHash()).toString('hex').toLowerCase();
+    if (!passkeyAccountWasmAllowlist().has(hash)) {
+      throw new Error(`Passkey deploy WASM hash not allowlisted: ${hash}`);
+    }
+    return;
+  }
+  if (name === 'hostFunctionTypeInvokeContract') {
+    return;
+  }
+  throw new Error(`Unsupported host function for passkey submit: ${name}`);
+}
+
+/**
+ * Fee-sponsor a pre-authorized Soroban call (OpenZeppelin / smart-account-kit).
+ * Operator G is tx source and pays XLM. Auth entries must already be signed
+ * (passkey / shared deployer); this path never decrypts user keys.
+ *
+ * @param {{ func: string, auth: string[] }} params base64 XDR
+ */
+export async function submitSponsoredSoroban({ func: funcB64, auth: authB64, memoType, memo }) {
+  if (typeof funcB64 !== 'string' || !Array.isArray(authB64)) {
+    throw new Error("func (string) and auth (string[]) are required");
+  }
+
+  let func;
+  let auth;
+  try {
+    func = xdr.HostFunction.fromXDR(funcB64, 'base64');
+    auth = authB64.map((a) => xdr.SorobanAuthorizationEntry.fromXDR(a, 'base64'));
+  } catch (e) {
+    throw new Error(`func/auth contains invalid XDR: ${e.message || e}`);
+  }
+
+  assertPasskeyHostFunctionAllowed(func);
+
+  const opKp = operatorKeypair();
+  const srv = server();
+  const account = await srv.getAccount(opKp.publicKey());
+  const memoObj = stellarMemoFromSpec(memo ? { type: memoType || 'text', value: memo } : null);
+  let builder = new TransactionBuilder(account, {
+    fee: '100000',
+    networkPassphrase: passphrase(),
+  }).addOperation(Operation.invokeHostFunction({ func, auth }));
+  if (memoObj) {
+    builder = builder.addMemo(memoObj);
+  }
+  const tx = builder.setTimeout(90).build();
+
+  const sim = await srv.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    const detail = sim.error || JSON.stringify(sim).slice(0, 1200);
+    throw new Error(`Submission simulation failed: ${detail}`);
+  }
+  if (rpc.Api.isSimulationRestore(sim)) {
+    throw new Error('Submission simulation requires restore; operator footprint needs restore first');
+  }
+
+  const assembled = rpc.assembleTransaction(tx, sim).build();
+  const sorobanData = assembled.toEnvelope().v1().tx().ext().sorobanData();
+  const resources = sorobanData.resources();
+  const bumped = xdr.SorobanTransactionData.fromXDR(sorobanData.toXDR());
+  bumped.resources().instructions(Math.min(resources.instructions() * 2, 100000000));
+  const prepared = TransactionBuilder.cloneFrom(assembled, {
+    fee: String(Math.max(Number(sim.minResourceFee || 0) * 2, 500000)),
+    sorobanData: bumped,
+  }).build();
+  prepared.sign(opKp);
+
+  const send = await srv.sendTransaction(prepared);
+  if (send.status === 'ERROR') {
+    throw new Error(`sendTransaction ERROR: ${JSON.stringify(send.errorResult || send).slice(0, 1200)}`);
+  }
+  await waitTx(srv, send.hash);
+  return { tx_hash: send.hash, hash: send.hash, explorer_url: explorerTx(send.hash) };
 }

@@ -78,13 +78,43 @@ final class WalletStep extends AbstractStep
         }
 
         if ($fiat === 'XOF') {
-            $country = (string) $ctx->stateValue('xof_country', 'TG');
-            $countryFlag = $country === 'BJ' ? '🇧🇯' : '🇹🇬';
-            $countryLabel = $country === 'BJ' ? 'Benin' : 'Togo';
-            $btnLabels = $country === 'BJ'
-                ? ['sell_xof_net_mtn' => 'MTN', 'sell_xof_net_moov' => 'Moov']
-                : ['sell_xof_net_tmoney' => 'TMoney', 'sell_xof_net_moov' => 'Moov', 'sell_xof_net_mixx' => 'Mixx by Yas'];
+            $country = (string) $ctx->stateValue('xof_country', '');
+            $presetAccount = (string) $ctx->stateValue('preset_account', '');
+            $existingBankCode = strtoupper((string) $ctx->stateValue('bank_code', ''));
 
+            if ($country === '' && $presetAccount !== '') {
+                $country = (string) (\AptosV2\Support\XofCorridorCatalog::countryCodeFromPhone($presetAccount) ?? '');
+            }
+            if ($country === '') {
+                $country = 'TG';
+            }
+            $meta = \AptosV2\Support\XofCorridorCatalog::countryMeta($country);
+            $countryFlag = $meta['flag'] ?? '';
+            $countryLabel = $meta['name'] ?? $country;
+
+            // Network + phone already known → quote and queue PIN in this turn
+            if ($existingBankCode !== '' && $presetAccount !== '') {
+                $bankName = (string) $ctx->stateValue('bank_name', $existingBankCode . ' MoMo');
+                $patched = $ctx->withState([
+                    'fiat' => 'XOF',
+                    'crypto_amount' => $amountStr,
+                    'asset' => $asset,
+                    'wallet_chain' => $chain,
+                    'bank_code' => $existingBankCode,
+                    'bank_name' => $bankName,
+                    'preset_account' => $presetAccount,
+                    'preset_bank_guess' => (string) $ctx->stateValue('preset_bank_guess', $bankName),
+                    'xof_country' => $country,
+                    'payout_rail' => 'boundlesspay',
+                    'xof_mode' => (string) $ctx->stateValue('xof_mode', 'crypto_to_xof'),
+                ]);
+                /** @var ExecutionService $executor */
+                $executor = $ctx->services->get('sell_execution');
+
+                return $executor->finalizeBankAndQueuePin($patched, $presetAccount, $existingBankCode);
+            }
+
+            $btnLabels = \AptosV2\Support\XofCorridorCatalog::networkButtons($country);
             $this->buttons(
                 $ctx,
                 "{$countryFlag} *XOF MoMo payout* — {$countryLabel}\n\nCashing out *{$amountStr} {$asset}* from *" .
@@ -98,6 +128,8 @@ final class WalletStep extends AbstractStep
                 'asset' => $asset,
                 'xof_country' => $country,
                 'wallet_chain' => $chain,
+                'preset_account' => $presetAccount !== '' ? $presetAccount : null,
+                'payout_rail' => 'boundlesspay',
             ], ['action' => 'sell_xof_network_prompt']);
         }
 

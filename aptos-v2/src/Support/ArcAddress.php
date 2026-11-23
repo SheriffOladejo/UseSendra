@@ -27,4 +27,32 @@ final class ArcAddress
 
         return self::isValid($addr) ? $addr : null;
     }
+
+    /**
+     * Circle Modular Wallet (passkey MSCA) address, if registered.
+     *
+     * @param array<string, mixed> $user
+     */
+    public static function passkeyFromUser(array $user): ?string
+    {
+        $addr = self::normalize((string) ($user['arc_passkey_address'] ?? ''));
+
+        return self::isValid($addr) ? $addr : null;
+    }
+
+    /**
+     * Active Arc receive/spend address based on preferred_arc_wallet.
+     * Custodial keys are preserved even when passkey is preferred.
+     *
+     * @param array<string, mixed> $user
+     */
+    public static function activeFromUser(array $user): ?string
+    {
+        $preferred = strtolower(trim((string) ($user['preferred_arc_wallet'] ?? 'custodial')));
+        if ($preferred === 'passkey') {
+            return self::passkeyFromUser($user) ?? self::fromUser($user);
+        }
+
+        return self::fromUser($user) ?? self::passkeyFromUser($user);
+    }
 }

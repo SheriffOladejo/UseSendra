@@ -12,6 +12,7 @@ use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Support\AptosBalanceService;
+use AptosV2\Support\CustodialMigration;
 
 final class ExecutionService
 {
@@ -38,6 +39,10 @@ final class ExecutionService
             return StepResult::complete(['action' => 'swap_pending_exists']);
         }
 
+        if (CustodialMigration::interceptIfNeeded($this->whatsapp, $this->userModel, $this->pendingTx, $from, $user)) {
+            return StepResult::complete(['action' => 'migration_required']);
+        }
+
         $amount = (float) $ctx->stateValue('amount', 0);
         $fromAsset = (string) $ctx->stateValue('from_asset', '');
         $toAsset = (string) $ctx->stateValue('to_asset', '');
@@ -53,11 +58,22 @@ final class ExecutionService
             return StepResult::complete(['action' => 'swap_state_invalid']);
         }
 
-        $wallet = (string) ($user['aptos_address'] ?? '');
+        $wallet = (string) (\AptosV2\Support\AptosAddress::activeFromUser($user) ?? '');
         if ($wallet === '') {
             $this->whatsapp->sendMessage($from, '❌ No wallet on file. Type *hi* to get started.');
 
             return StepResult::complete(['action' => 'swap_no_wallet']);
+        }
+
+        if (\AptosV2\Support\AptosPasskeyUrls::shouldUsePasskeyForAptos($user)) {
+            $this->whatsapp->sendMessage(
+                $from,
+                "⚠️ *Swap* from your Aptos passkey wallet isn’t available in chat yet.\n\n" .
+                "Send, receive, buy, sell, and vouchers already use your passkey wallet.\n" .
+                'For swaps, keep using your custodial Aptos balance for now, or email support@usesendra.com.'
+            );
+
+            return StepResult::complete(['action' => 'swap_passkey_unsupported']);
         }
 
         $balanceRow = $this->balances->fetch($wallet);

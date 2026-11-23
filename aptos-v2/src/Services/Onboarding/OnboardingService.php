@@ -8,13 +8,14 @@ use App\Controllers\AuthController;
 use App\Models\User;
 use App\Services\SendraVoucherService;
 use App\Services\WhatsAppService;
-use AptosV2\Support\PinPromptService;
 use AptosV2\Support\AptosServiceClient;
-use AptosV2\Support\ArcWalletService;
-use AptosV2\Support\StellarWalletService;
+use AptosV2\Support\PasskeyPreference;
+use AptosV2\Support\PinPromptService;
+use AptosV2\Support\UnifiedPasskeyUrls;
 
 /**
  * Sendra-native account creation (ported from legacy MessageController).
+ * New Sendra users are passkey-first (opted in) and create wallets via unified setup.
  */
 final class OnboardingService
 {
@@ -28,7 +29,7 @@ final class OnboardingService
     }
 
     /**
-     * @return array{success: bool, reason?: string}
+     * @return array{success: bool, reason?: string, account_type?: string}
      */
     public function createAccount(string $phone, string $username, bool $isLogistics = false): array
     {
@@ -46,6 +47,78 @@ final class OnboardingService
             $isLogistics ? '⏳ Setting up your logistics account...' : '⏳ Setting up your Sendra account...'
         );
 
+        if ($isLogistics) {
+            return $this->createLogisticsAccount($phone, $username);
+        }
+
+        return $this->createPasskeyFirstAccount($phone, $username);
+    }
+
+    /**
+     * @return array{success: bool, reason?: string, account_type?: string}
+     */
+    private function createPasskeyFirstAccount(string $phone, string $username): array
+    {
+        // Account row first; wallets come from unified passkey setup (no custodial keys).
+        $result = $this->auth->signup(
+            $phone,
+            $username,
+            '',
+            null,
+            'sendra',
+            false,
+            false
+        );
+
+        if (empty($result['success'])) {
+            error_log('aptos-v2 onboarding: DB signup failed for ' . $phone . ': ' . ($result['message'] ?? ''));
+            $this->whatsapp->sendMessage($phone, '❌ Could not save your account. Please try again.');
+
+            return ['success' => false, 'reason' => 'db_signup_failed'];
+        }
+
+        PasskeyPreference::optIn($this->userModel, $phone);
+        $this->userModel->update($phone, ['awaiting_pin_setup' => 0]);
+
+        $this->whatsapp->sendMessage(
+            $phone,
+            "🎉 *Welcome to Sendra, {$username}!*\n\n" .
+            "Your account is ready. Next, create your *passkey wallets* for Aptos, Stellar & Arc — " .
+            "one Face ID / fingerprint, and Sendra never holds that private key.\n\n" .
+            "Type *opt out passkey* later if you prefer custodial PIN wallets."
+        );
+        usleep(250000);
+
+        $freshUser = $this->userModel->findByPhone($phone);
+        UnifiedPasskeyUrls::promptSetup(
+            $this->whatsapp,
+            $phone,
+            is_array($freshUser) ? $freshUser : []
+        );
+
+        if (is_array($freshUser)) {
+            $claim = $this->voucherService()->claimEscrowedForUser($freshUser);
+            if (!empty($claim['claimed_count'])) {
+                $count = (int) $claim['claimed_count'];
+                $plural = $count === 1 ? '' : 's';
+                $this->whatsapp->sendMessage(
+                    $phone,
+                    "🎟️ We found *{$count}* escrowed voucher{$plural} for your phone number. " .
+                    "Complete passkey setup, then type *balance* — we’ll release them to your wallet."
+                );
+            }
+        }
+
+        return ['success' => true, 'account_type' => 'sendra', 'wallet_mode' => 'passkey'];
+    }
+
+    /**
+     * Logistics keeps the custodial Aptos path.
+     *
+     * @return array{success: bool, reason?: string, account_type?: string}
+     */
+    private function createLogisticsAccount(string $phone, string $username): array
+    {
         $response = $this->callAptosServiceCreate($phone);
         if ($response === null || empty($response['success'])) {
             error_log('aptos-v2 onboarding: account creation failed for ' . $phone . ': ' . json_encode($response));
@@ -60,7 +133,8 @@ final class OnboardingService
             (string) $response['aptos_address'],
             (string) $response['encrypted_private_key'],
             'sendra',
-            $isLogistics
+            true,
+            false
         );
 
         if (empty($result['success'])) {
@@ -70,57 +144,13 @@ final class OnboardingService
             return ['success' => false, 'reason' => 'db_signup_failed'];
         }
 
-        if ($isLogistics) {
-            $this->whatsapp->sendMessage(
-                $phone,
-                "🚚 Your logistics account has been created!\n\n" .
-                'You can now get delivery orders through our platform.'
-            );
-
-            return ['success' => true, 'account_type' => 'logistics'];
-        }
-
-        $this->userModel->update($phone, ['awaiting_pin_setup' => 1]);
-
-        // Provision Stellar/Arc up front; deposit addresses are shown only when user types *receive*
-        $freshForStellar = $this->userModel->findByPhone($phone);
-        if (is_array($freshForStellar)) {
-            $stellar = (new StellarWalletService($this->userModel))->provision($phone, $freshForStellar);
-            if (empty($stellar['success']) || empty($stellar['stellar_address'])) {
-                error_log('onboarding stellar provision failed for ' . $phone . ': ' . json_encode($stellar));
-            }
-            $freshForArc = $this->userModel->findByPhone($phone);
-            if (is_array($freshForArc)) {
-                $arc = (new ArcWalletService($this->userModel))->provision($phone, $freshForArc);
-                if (empty($arc['success']) || empty($arc['arc_address'])) {
-                    error_log('onboarding arc provision failed for ' . $phone . ': ' . json_encode($arc));
-                }
-            }
-        }
-
         $this->whatsapp->sendMessage(
             $phone,
-            "✅ *Your Sendra wallets are ready!*\n\n" .
-            "Type *receive* to get your deposit address for:\n\n" .
-            "• Aptos\n" .
-            "• Stellar\n" .
-            "• Arc"
+            "🚚 Your logistics account has been created!\n\n" .
+            'You can now get delivery orders through our platform.'
         );
-        $freshUser = $this->userModel->findByPhone($phone);
-        if (is_array($freshUser)) {
-            $claim = $this->voucherService()->claimEscrowedForUser($freshUser);
-            if (!empty($claim['claimed_count'])) {
-                $count = (int) $claim['claimed_count'];
-                $plural = $count === 1 ? '' : 's';
-                $this->whatsapp->sendMessage(
-                    $phone,
-                    "🎟️ We found *{$count}* escrowed voucher{$plural} for your phone number and released it to your wallet."
-                );
-            }
-        }
-        $this->pinPrompts->sendSetupPrompt($phone);
 
-        return ['success' => true, 'account_type' => 'sendra'];
+        return ['success' => true, 'account_type' => 'logistics'];
     }
 
     public function pendingEscrowVoucherCount(string $phone): int

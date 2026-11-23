@@ -67,4 +67,23 @@ final class StepContext
             $this->services,
         );
     }
+
+    /**
+     * Return a copy with merged flow state (e.g. before same-turn finalize).
+     *
+     * @param array<string, mixed> $patch
+     */
+    public function withState(array $patch): self
+    {
+        return new self(
+            $this->from,
+            $this->message,
+            $this->messageLower,
+            $this->user,
+            array_merge($this->state, $patch),
+            $this->displayName,
+            $this->inboundWamid,
+            $this->services,
+        );
+    }
 }

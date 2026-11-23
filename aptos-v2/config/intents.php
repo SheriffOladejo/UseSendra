@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use AptosV2\Support\ChangePinIntent;
 use AptosV2\Support\GreetingMatcher;
+use AptosV2\Support\PasskeyPreference;
 
 /**
  * Flow-entry intents (the command layer in front of the step router).
@@ -12,6 +13,22 @@ use AptosV2\Support\GreetingMatcher;
  */
 
 return [
+    // ── Passkey opt-in / opt-out ───────────────────────────────────────────────
+    [
+        'match' => static function (string $message, string $messageLower): bool {
+            return PasskeyPreference::isOptInMessage($messageLower);
+        },
+        'flow' => 'cmd',
+        'step' => 'opt_in_passkey',
+    ],
+    [
+        'match' => static function (string $message, string $messageLower): bool {
+            return PasskeyPreference::isOptOutMessage($messageLower);
+        },
+        'flow' => 'cmd',
+        'step' => 'opt_out_passkey',
+    ],
+
     // ── Onboarding (guest users — Kernel remaps greetings here) ───────────────
     [
         'match' => static function (string $message, string $messageLower): bool {

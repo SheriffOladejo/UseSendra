@@ -12,6 +12,25 @@ final class PinConfirmTokenService
     public const MODE_CONFIRM = 'confirm';
     public const MODE_SETUP = 'setup';
     public const MODE_CHANGE = 'change';
+    /** Arc Circle Modular Wallet passkey registration page. */
+    public const MODE_ARC_PASSKEY = 'arc_passkey';
+    /** Confirm Arc send/offramp by signing a UserOp with the passkey. */
+    public const MODE_ARC_PASSKEY_CONFIRM = 'arc_passkey_confirm';
+    /** Stellar OpenZeppelin Smart Account passkey registration page. */
+    public const MODE_STELLAR_PASSKEY = 'stellar_passkey';
+    /** Confirm Stellar send/offramp by signing with the passkey. */
+    public const MODE_STELLAR_PASSKEY_CONFIRM = 'stellar_passkey_confirm';
+    /** Aptos native WebAuthn (AIP-66) passkey registration page. */
+    public const MODE_APTOS_PASSKEY = 'aptos_passkey';
+    /** Confirm Aptos send/offramp by signing with the passkey. */
+    public const MODE_APTOS_PASSKEY_CONFIRM = 'aptos_passkey_confirm';
+    /** Unified Arc-as-root passkey setup (one Face ID → Arc + Aptos + Stellar). */
+    public const MODE_UNIFIED_PASSKEY = 'unified_passkey';
+    /**
+     * Forced custodial→passkey migration setup.
+     * Same registration UX as unified_passkey, but preferences flip only after fund sweep.
+     */
+    public const MODE_UNIFIED_PASSKEY_MIGRATE = 'unified_passkey_migrate';
 
     public static function secret(): string
     {
@@ -41,6 +60,46 @@ final class PinConfirmTokenService
         return self::issue(self::MODE_CHANGE, $phone, $expiresAt);
     }
 
+    public static function issueArcPasskey(string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_ARC_PASSKEY, $phone, $expiresAt);
+    }
+
+    public static function issueArcPasskeyConfirm(string $pendingId, string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_ARC_PASSKEY_CONFIRM, $phone, $expiresAt, $pendingId);
+    }
+
+    public static function issueStellarPasskey(string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_STELLAR_PASSKEY, $phone, $expiresAt);
+    }
+
+    public static function issueStellarPasskeyConfirm(string $pendingId, string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_STELLAR_PASSKEY_CONFIRM, $phone, $expiresAt, $pendingId);
+    }
+
+    public static function issueAptosPasskey(string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_APTOS_PASSKEY, $phone, $expiresAt);
+    }
+
+    public static function issueAptosPasskeyConfirm(string $pendingId, string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_APTOS_PASSKEY_CONFIRM, $phone, $expiresAt, $pendingId);
+    }
+
+    public static function issueUnifiedPasskey(string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_UNIFIED_PASSKEY, $phone, $expiresAt);
+    }
+
+    public static function issueUnifiedPasskeyMigrate(string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_UNIFIED_PASSKEY_MIGRATE, $phone, $expiresAt);
+    }
+
     /**
      * @return string URL-safe token
      */
@@ -52,7 +111,13 @@ final class PinConfirmTokenService
             'phone' => $phone,
             'exp' => $expiresAt,
         ];
-        if ($mode === self::MODE_CONFIRM && $pendingId !== null && $pendingId !== '') {
+        $needsPending = in_array($mode, [
+            self::MODE_CONFIRM,
+            self::MODE_ARC_PASSKEY_CONFIRM,
+            self::MODE_STELLAR_PASSKEY_CONFIRM,
+            self::MODE_APTOS_PASSKEY_CONFIRM,
+        ], true);
+        if ($needsPending && $pendingId !== null && $pendingId !== '') {
             $payload['pid'] = $pendingId;
         }
 
@@ -118,11 +183,28 @@ final class PinConfirmTokenService
             return null;
         }
 
-        if ($mode === self::MODE_CONFIRM && $pendingId === '') {
+        if (in_array($mode, [
+            self::MODE_CONFIRM,
+            self::MODE_ARC_PASSKEY_CONFIRM,
+            self::MODE_STELLAR_PASSKEY_CONFIRM,
+            self::MODE_APTOS_PASSKEY_CONFIRM,
+        ], true) && $pendingId === '') {
             return null;
         }
 
-        if (!in_array($mode, [self::MODE_CONFIRM, self::MODE_SETUP, self::MODE_CHANGE], true)) {
+        if (!in_array($mode, [
+            self::MODE_CONFIRM,
+            self::MODE_SETUP,
+            self::MODE_CHANGE,
+            self::MODE_ARC_PASSKEY,
+            self::MODE_ARC_PASSKEY_CONFIRM,
+            self::MODE_STELLAR_PASSKEY,
+            self::MODE_STELLAR_PASSKEY_CONFIRM,
+            self::MODE_APTOS_PASSKEY,
+            self::MODE_APTOS_PASSKEY_CONFIRM,
+            self::MODE_UNIFIED_PASSKEY,
+            self::MODE_UNIFIED_PASSKEY_MIGRATE,
+        ], true)) {
             return null;
         }
 

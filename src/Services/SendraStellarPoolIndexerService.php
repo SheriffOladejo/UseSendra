@@ -310,7 +310,10 @@ final class SendraStellarPoolIndexerService
             'currency' => $displayAsset,
             'chain' => 'stellar',
             'status' => 'confirmed',
-            'aptos_address' => (string) ($user['stellar_address'] ?? ''),
+            'aptos_address' => (string) (
+                \AptosV2\Support\StellarAddress::activeFromUser($user)
+                ?? ($user['stellar_address'] ?? '')
+            ),
             'counterparty' => StellarReceive::sharedAddress(),
             'tx_hash' => $sweepHash !== '' ? $sweepHash : $inboundHash,
             'explorer_url' => $explorer,

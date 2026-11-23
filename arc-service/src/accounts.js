@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { isAddress } from 'viem';
-import { createAccount, usdcBalance } from './arcOps.js';
+import { createAccount, estimateTransferFee, usdcBalance } from './arcOps.js';
 import { encryptKey } from './keyManager.js';
 
 export const accountRoutes = Router();
@@ -44,6 +44,42 @@ accountRoutes.post('/balance', async (req, res) => {
     });
   } catch (e) {
     console.error('[accounts/balance]', e);
+    res.status(500).json({ success: false, error: e.message || String(e) });
+  }
+});
+
+accountRoutes.post('/estimate-fee', async (req, res) => {
+  const {
+    arc_address,
+    sender,
+    recipient,
+    amount,
+    mode,
+  } = req.body || {};
+  const from = String(arc_address || sender || '');
+  if (!from || !isAddress(from)) {
+    res.status(400).json({ success: false, error: 'arc_address is required' });
+    return;
+  }
+  if (recipient && !isAddress(recipient)) {
+    res.status(400).json({ success: false, error: 'recipient must be an Arc address' });
+    return;
+  }
+
+  try {
+    const fee = await estimateTransferFee({
+      sender: from,
+      recipient: recipient || undefined,
+      amount: amount || '0',
+      mode: String(mode || 'passkey').toLowerCase() === 'custodial' ? 'custodial' : 'passkey',
+    });
+    res.json({
+      success: true,
+      address: from,
+      ...fee,
+    });
+  } catch (e) {
+    console.error('[accounts/estimate-fee]', e);
     res.status(500).json({ success: false, error: e.message || String(e) });
   }
 });

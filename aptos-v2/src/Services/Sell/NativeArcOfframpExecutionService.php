@@ -9,10 +9,13 @@ use App\Services\SendraCentiivRampService;
 use App\Services\WhatsAppService;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Persistence\TransactionHistoryRepository;
+use AptosV2\Support\ArcAddress;
+use AptosV2\Support\ArcGasFee;
+use AptosV2\Support\ArcPasskeyUrls;
 use AptosV2\Support\ArcServiceClient;
 
 /**
- * Native Arc USDC → Centiiv pay-in after PIN (no 1Click).
+ * Native Arc USDC → Centiiv pay-in (PIN path or passkey-preferred path).
  */
 final class NativeArcOfframpExecutionService
 {
@@ -27,29 +30,44 @@ final class NativeArcOfframpExecutionService
     }
 
     /**
+     * Create Centiiv Arc order + pay-in address for a pending offramp (idempotent).
+     * Used by PIN execution and by the passkey confirm page (no PIN).
+     *
      * @param array<string, mixed> $user
      * @param array<string, mixed> $pending
-     * @return array{success: bool, error?: string}
+     * @return array{success: bool, payin?: string, order_id?: string, sender?: string, error?: string}
      */
-    public function execute(string $from, array $user, array $pending): array
+    public function preparePayin(string $from, array $user, array $pending): array
     {
         $pendingId = (string) ($pending['id'] ?? '');
         $meta = $this->pendingTx->decodeMeta($pending);
+
+        $existingPayin = trim((string) ($meta['centiiv_payin_address'] ?? ''));
+        $preferPasskey = ArcPasskeyUrls::shouldUsePasskeyForArc($user)
+            || (!empty($meta['needs_arc_passkey_sign']) && ArcPasskeyUrls::userHasPasskey($user));
+        $arcAddr = (string) (ArcAddress::activeFromUser($user) ?? '');
+        if ($existingPayin !== '') {
+            $sender = $arcAddr !== ''
+                ? $arcAddr
+                : trim((string) ($meta['arc_sender_address'] ?? ''));
+
+            return [
+                'success' => true,
+                'payin' => $existingPayin,
+                'order_id' => (string) ($meta['centiiv_order_id'] ?? ''),
+                'sender' => $sender,
+            ];
+        }
+
         $sellCtx = is_array($meta['sell_ctx'] ?? null) ? $meta['sell_ctx'] : [];
         $sellCtx['centiiv_network'] = 'ARC';
 
         $amount = (float) ($pending['amount'] ?? 0);
-        $arcAddr = trim((string) ($user['arc_address'] ?? ''));
-        $arcKey = (string) ($user['encrypted_arc_private_key'] ?? '');
-        if ($arcAddr === '' || $arcKey === '') {
-            $this->fail($from, $pendingId, 'No Arc wallet on file.');
-
-            return ['success' => false, 'error' => 'missing_arc_wallet'];
+        if ($arcAddr === '') {
+            return ['success' => false, 'error' => 'No Arc wallet on file.'];
         }
         if (strtoupper((string) ($pending['currency'] ?? 'USDC')) !== 'USDC') {
-            $this->fail($from, $pendingId, 'Arc cash-out is USDC only.');
-
-            return ['success' => false, 'error' => 'arc_usdc_only'];
+            return ['success' => false, 'error' => 'Arc cash-out is USDC only.'];
         }
 
         $sellCtx['refund_address'] = $arcAddr;
@@ -68,17 +86,12 @@ final class NativeArcOfframpExecutionService
             $agg
         );
         if (empty($created['success'])) {
-            $msg = (string) ($created['error'] ?? 'Could not open payout order.');
-            $this->fail($from, $pendingId, $msg);
-
-            return ['success' => false, 'error' => $msg];
+            return ['success' => false, 'error' => (string) ($created['error'] ?? 'Could not open payout order.')];
         }
 
         $payin = SendraCentiivRampService::extractEvmDepositAddress($created['data']);
         if ($payin === null || $payin === '') {
-            $this->fail($from, $pendingId, 'Payout partner did not return an Arc deposit address.');
-
-            return ['success' => false, 'error' => 'missing_payin'];
+            return ['success' => false, 'error' => 'Payout partner did not return an Arc deposit address.'];
         }
 
         if ($pendingId !== '') {
@@ -86,8 +99,76 @@ final class NativeArcOfframpExecutionService
                 'centiiv_order_id' => $created['order_id'],
                 'centiiv_payin_address' => $payin,
                 'chain' => 'arc',
+                'needs_arc_passkey_sign' => $preferPasskey,
+                'arc_passkey_sign_kind' => $preferPasskey ? 'offramp' : null,
+                'arc_sender_address' => $arcAddr,
             ]);
             $this->pendingTx->updateRecipient($pendingId, $payin);
+        }
+
+        return [
+            'success' => true,
+            'payin' => $payin,
+            'order_id' => (string) ($created['order_id'] ?? ''),
+            'sender' => $arcAddr,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     * @param array<string, mixed> $pending
+     * @return array{success: bool, error?: string, awaiting_passkey?: bool}
+     */
+    public function execute(string $from, array $user, array $pending): array
+    {
+        $pendingId = (string) ($pending['id'] ?? '');
+        $preferPasskey = ArcPasskeyUrls::shouldUsePasskeyForArc($user);
+        $arcKey = (string) ($user['encrypted_arc_private_key'] ?? '');
+
+        $prepared = $this->preparePayin($from, $user, $pending);
+        if (empty($prepared['success'])) {
+            $msg = (string) ($prepared['error'] ?? 'Could not open payout order.');
+            $this->fail($from, $pendingId, $msg);
+
+            return ['success' => false, 'error' => $msg];
+        }
+
+        $payin = (string) ($prepared['payin'] ?? '');
+        $arcAddr = (string) ($prepared['sender'] ?? '');
+
+        // Preferred passkey users should not hit PIN execute; safety net only.
+        if ($preferPasskey) {
+            $amountStr = (string) ($pending['amount'] ?? '');
+            $afford = ArcGasFee::assertCanSend($user, $amountStr, $payin !== '' ? $payin : null);
+            if (empty($afford['ok'])) {
+                $this->fail($from, $pendingId, (string) ($afford['error'] ?? 'insufficient Arc USDC'));
+
+                return ['success' => false, 'error' => 'insufficient_for_fee'];
+            }
+            $this->userModel->setPendingTransaction($from, $pendingId);
+            $url = ArcPasskeyUrls::buildConfirmUrl(
+                $pendingId,
+                $from,
+                strtotime((string) ($pending['expires_at'] ?? '')) ?: (time() + 300)
+            );
+            $feeLine = ArcGasFee::whatsappLine(is_array($afford['estimate'] ?? null) ? $afford['estimate'] : null);
+            $feeBlock = $feeLine !== '' ? $feeLine . "\n\n" : '';
+            $this->whatsapp->sendCTAUrlButton(
+                $from,
+                "✅ Payout order ready.\n\n"
+                . "Debit *{$amountStr} USDC* from your Arc passkey wallet to finish cash-out.\n"
+                . $feeBlock,
+                'Authenticate',
+                $url
+            );
+
+            return ['success' => true, 'awaiting_passkey' => true];
+        }
+
+        if ($arcAddr === '' || $arcKey === '') {
+            $this->fail($from, $pendingId, 'No Arc wallet on file.');
+
+            return ['success' => false, 'error' => 'missing_arc_wallet'];
         }
 
         $xfer = $this->arcClient->execute([
@@ -120,7 +201,6 @@ final class NativeArcOfframpExecutionService
             'direction' => 'out',
             'amount' => $pending['amount'],
             'currency' => 'USDC',
-            'chain' => 'arc',
             'status' => 'confirmed',
             'aptos_address' => $arcAddr,
             'counterparty' => $payin,

@@ -13,9 +13,7 @@ trait CommandSupport
 {
     protected function walletAddress(StepContext $ctx): ?string
     {
-        $addr = $ctx->user['aptos_address'] ?? null;
-
-        return is_string($addr) && trim($addr) !== '' ? trim($addr) : null;
+        return \AptosV2\Support\AptosAddress::activeFromUser($ctx->user);
     }
 
     protected function displayName(StepContext $ctx): string

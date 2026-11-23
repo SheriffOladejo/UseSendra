@@ -6,6 +6,7 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 require dirname(__DIR__, 2) . '/config/bootstrap_env.php';
 
 use App\Services\SendraCentiivPayoutReceiptFactory;
+use App\Services\SendraCentiivWebhookService;
 use App\Services\SendraPayoutReceiptImageService;
 use App\Services\WhatsAppService;
 
@@ -52,7 +53,6 @@ $norm = [
     'oneclick_correlation_id' => $oneclick,
 ];
 
-require_once dirname(__DIR__, 2) . '/CentiivWebhook.php';
 require_once dirname(__DIR__, 2) . '/config/Database.php';
 
 $storedRef = null;
@@ -63,10 +63,19 @@ try {
     $cfg = $bots[$phoneId]['db_config'] ?? null;
     if (is_array($cfg)) {
         $aptosDb = Database::getInstance($cfg, false)->getConnection();
-        $storedRef = centiiv_sendra_lookup_payout_reference($aptosDb, $orderId);
-        $ledgerPatch = centiiv_sendra_merge_ledger_meta_from_pending($aptosDb, $orderId);
+        // Minimal service instance for receipt helper methods (logistics DB unused here).
+        $svc = new SendraCentiivWebhookService(
+            $aptosDb,
+            $aptosDb,
+            $access,
+            $phoneId,
+            $phoneId,
+            dirname(__DIR__, 2)
+        );
+        $storedRef = $svc->centiiv_sendra_lookup_payout_reference($aptosDb, $orderId);
+        $ledgerPatch = $svc->centiiv_sendra_merge_ledger_meta_from_pending($aptosDb, $orderId);
         if ($ledgerPatch !== []) {
-            $receiptEvent = centiiv_sendra_patch_event_metadata($event, $ledgerPatch);
+            $receiptEvent = $svc->centiiv_sendra_patch_event_metadata($event, $ledgerPatch);
             if (!empty($ledgerPatch['sendra_ledger_asset'])) {
                 $norm['ledger_asset'] = $ledgerPatch['sendra_ledger_asset'];
             }

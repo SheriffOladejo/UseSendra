@@ -28,6 +28,13 @@ final class Guard
             return StepResult::complete(['action' => 'sell_disabled']);
         }
 
+        $hold = \App\Services\SendraTxMonitorService::blockMessage($ctx->db(), $ctx->from);
+        if ($hold !== null) {
+            $whatsapp->sendMessage($ctx->from, $hold);
+
+            return StepResult::complete(['action' => 'activity_hold']);
+        }
+
         if (!self::prerequisitesOk($ctx, $whatsapp)) {
             return StepResult::complete(['action' => 'sell_blocked']);
         }
@@ -91,7 +98,7 @@ final class Guard
             return StepResult::stay(['action' => 'sell_usdt_unavailable']);
         }
 
-        $wallet = (string) ($ctx->user['aptos_address'] ?? '');
+        $wallet = (string) (\AptosV2\Support\AptosAddress::activeFromUser($ctx->user) ?? '');
         if ($wallet === '') {
             $whatsapp->sendMessage($ctx->from, '❌ No wallet on file. Type *hi* to get started.');
 
@@ -138,7 +145,7 @@ final class Guard
 
             return StepResult::stay(['action' => 'sell_stellar_asset']);
         }
-        $wallet = (string) ($ctx->user['stellar_address'] ?? '');
+        $wallet = (string) (\AptosV2\Support\StellarAddress::activeFromUser($ctx->user) ?? '');
         if ($wallet === '') {
             return WalletChoice::missingStellar($ctx);
         }
@@ -181,7 +188,7 @@ final class Guard
 
             return StepResult::stay(['action' => 'sell_amount_too_small']);
         }
-        $wallet = (string) ($ctx->user['arc_address'] ?? '');
+        $wallet = (string) (\AptosV2\Support\ArcAddress::activeFromUser($ctx->user) ?? '');
         if ($wallet === '') {
             return WalletChoice::missingArc($ctx);
         }
@@ -255,12 +262,19 @@ final class Guard
 
     private static function prerequisitesOk(StepContext $ctx, WhatsAppService $whatsapp): bool
     {
-        if (empty($ctx->user['aptos_address'])) {
+        if (\AptosV2\Support\AptosAddress::activeFromUser($ctx->user) === null
+            && \AptosV2\Support\AptosAddress::fromUser($ctx->user) === null
+            && \AptosV2\Support\AptosAddress::passkeyFromUser($ctx->user) === null
+        ) {
             $whatsapp->sendMessage($ctx->from, '❌ No wallet on file. Type *hi* to get started.');
 
             return false;
         }
-        if (empty($ctx->user['pin_hash'])) {
+        if (empty($ctx->user['pin_hash'])
+            && !\AptosV2\Support\AptosPasskeyUrls::shouldUsePasskeyForAptos($ctx->user)
+            && !\AptosV2\Support\ArcPasskeyUrls::shouldUsePasskeyForArc($ctx->user)
+            && !\AptosV2\Support\StellarPasskeyUrls::shouldUsePasskeyForStellar($ctx->user)
+        ) {
             $whatsapp->sendMessage($ctx->from, "⚠️ Set a *6-digit PIN* first to use sell.");
             $userModel = $ctx->services->get('user_model');
             $userModel->update($ctx->from, ['awaiting_pin_setup' => 1]);

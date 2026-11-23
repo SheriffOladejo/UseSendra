@@ -84,12 +84,14 @@ while ($row = $query->fetch(PDO::FETCH_ASSOC)) {
         $whatsapp->sendMessage($phone, $messageText);
         echo "  → Sent regular message\n";
     } else {
-        $whatsapp->sendTemplate(
+        // Paid template: explicit opt-in past the hard 23h gate.
+        $whatsapp->allowOutsideMessagingWindow(true)->sendTemplate(
             $phone,
             'incomplete_onboarding_reminder', // Create this template in Meta
             [$nextStepMessage]
         );
-        echo "  → Sent template (outside ~23h30m window)\n";
+        $whatsapp->allowOutsideMessagingWindow(false);
+        echo "  → Sent template (outside 23h window)\n";
     }
 }
 
@@ -130,13 +132,14 @@ while ($row = $locationQuery->fetch(PDO::FETCH_ASSOC)) {
         $whatsapp->sendMessage($phone, $messageText);
         echo "  → Sent regular message\n";
     } else {
-        // Send template
-        $whatsapp->sendTemplate(
+        // Paid template: explicit opt-in past the hard 23h gate.
+        $whatsapp->allowOutsideMessagingWindow(true)->sendTemplate(
             $phone,
             'location_setup_reminder', // Create this template in Meta
             [$firstName]
         );
-        echo "  → Sent template (outside ~23h30m window)\n";
+        $whatsapp->allowOutsideMessagingWindow(false);
+        echo "  → Sent template (outside 23h window)\n";
     }
 }
 

@@ -64,7 +64,8 @@ foreach ($stale as $row) {
         if (WhatsAppMessagingWindow::isWithinCustomerCareWindow(is_string($last) ? $last : null)) {
             $wa->sendMessage($driver['phone'], $body);
         } elseif ($templPaymentTimeoutRider !== '') {
-            $wa->sendTemplate($driver['phone'], $templPaymentTimeoutRider, [(string) $id]);
+            $wa->allowOutsideMessagingWindow(true)->sendTemplate($driver['phone'], $templPaymentTimeoutRider, [(string) $id]);
+            $wa->allowOutsideMessagingWindow(false);
         } else {
             error_log("cron_logistics_delivery_windows: outside WA window for rider {$driver['phone']}; set LOGISTICS_WA_TEMPLATE_PAYMENT_TIMEOUT_RIDER or skip");
         }
@@ -77,7 +78,8 @@ foreach ($stale as $row) {
         if (WhatsAppMessagingWindow::isWithinCustomerCareWindow($last)) {
             $wa->sendMessage($sender['phone'], $body);
         } elseif ($templPaymentTimeoutSender !== '') {
-            $wa->sendTemplate($sender['phone'], $templPaymentTimeoutSender, [(string) $id]);
+            $wa->allowOutsideMessagingWindow(true)->sendTemplate($sender['phone'], $templPaymentTimeoutSender, [(string) $id]);
+            $wa->allowOutsideMessagingWindow(false);
         } else {
             error_log("cron_logistics_delivery_windows: outside WA window for sender {$sender['phone']}; set LOGISTICS_WA_TEMPLATE_PAYMENT_TIMEOUT_SENDER");
         }
@@ -119,7 +121,8 @@ foreach ($expiredSearch as $row) {
                 ]
             );
         } elseif ($templSearchEndedSender !== '') {
-            $wa->sendTemplate($sender['phone'], $templSearchEndedSender, [(string) $id, trim($hint)]);
+            $wa->allowOutsideMessagingWindow(true)->sendTemplate($sender['phone'], $templSearchEndedSender, [(string) $id, trim($hint)]);
+            $wa->allowOutsideMessagingWindow(false);
         } else {
             error_log("cron_logistics_delivery_windows: outside WA window for sender {$sender['phone']} (search ended); set LOGISTICS_WA_TEMPLATE_SEARCH_ENDED_SENDER");
         }

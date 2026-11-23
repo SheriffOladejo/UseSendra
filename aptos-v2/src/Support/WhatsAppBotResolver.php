@@ -95,6 +95,10 @@ final class WhatsAppBotResolver
             return;
         }
 
+        // Always record inbound activity (even before a users row exists) so
+        // WhatsAppService can enforce the 23h customer-care window.
+        \App\Services\WhatsAppMessagingWindow::touchInbound($db, $phone, $phoneNumberId);
+
         try {
             $stmt = $db->prepare(
                 'UPDATE users SET last_whatsapp_phone_id = ? WHERE phone_number = ?'

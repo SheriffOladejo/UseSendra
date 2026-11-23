@@ -92,7 +92,10 @@ final class SendraDayaAptosService
     public function createBuyOrder(string $phone, array $userRow, array $ctx): array
     {
         $asset = strtoupper((string) ($ctx['asset'] ?? 'USDC'));
-        $aptos = trim((string) ($userRow['aptos_address'] ?? $ctx['user_aptos'] ?? ''));
+        $aptos = trim((string) (
+            \AptosV2\Support\AptosAddress::activeFromUser($userRow)
+            ?? ($ctx['user_aptos'] ?? '')
+        ));
         if ($aptos === '' || !str_starts_with(strtolower($aptos), '0x')) {
             return ['success' => false, 'error' => 'missing_aptos', 'user_message' => '❌ No Aptos wallet on file. Type *hi* to get started.'];
         }

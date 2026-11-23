@@ -1,171 +1,410 @@
-# Sendra (UseSendra)
+# Sendra
 
-**Buy, sell, send, and receive digital dollars — right in WhatsApp.**
+Sendra is a WhatsApp-first money product. Users buy, sell, send, and receive
+digital dollars in chat. Web pages cover PIN confirmation, KYC, the wallet
+client, the marketing site, and internal admin tools.
 
-Sendra is a chat-first money product for Africa. Users message the Sendra WhatsApp number, create an account in one tap, and move USDC/USDT without installing a wallet app or paying gas in a separate token.
+Production on this VPS is one PHP tree plus two Node signing services, Nginx,
+cron, and MySQL. The old paths `/var/www/html/coinectra` and
+`/var/www/usesendra.com/public_html` are gone. Do not look there.
 
-- **Product:** [usesendra.com](https://usesendra.com)
-- **WhatsApp:** [wa.me/2348144111831](https://wa.me/2348144111831)
-- **Repo:** [github.com/SheriffOladejo/UseSendra](https://github.com/SheriffOladejo/UseSendra)
+## TL;DR for an agent
 
----
+1. Edit and debug `/var/www/sendra/app` only. Nginx, PM2, and cron all use that tree.
+2. `/var/www/sendra/wallet` and `/var/www/sendra/logistics` are full sibling copies. They are not on the request path. A change there does not affect production.
+3. `webhook.php` is the WhatsApp and several callback entry points. Aptos WhatsApp always enters `aptos-v2` `Kernel`.
+4. Money state for the Aptos bot lives in the Aptos MySQL database (`APTOS_DB_*` in `app/.env`). `pending_transactions.human_description` is JSON, not prose.
+5. A stuck transfer is usually a row that a cron should have advanced, a provider status sitting in that JSON, or a Node signer that is down.
+6. Investigation is read-only unless the user explicitly asks to retry, disburse, or message the user. Recovery scripts send WhatsApp messages and move money.
+7. Do not leave temporary helper scripts in the tree.
 
-## What Sendra does
-
-| Capability | What the user experiences |
-|---|---|
-| **Buy** | Pay NGN (bank transfer / virtual account) → receive USDC or USDT on-chain |
-| **Sell / cash out** | Send stablecoins → NGN lands in a Nigerian bank account |
-| **Send** | Peer-to-peer USDC/USDT to a phone number (claimable voucher if the recipient is new) |
-| **Receive** | Deposit USDC/USDT to the user’s address on a supported network |
-| **Swap** | USDT ↔ USDC in-wallet |
-| **Balance & history** | Check balances and recent activity in chat |
-| **KYC** | Tiered identity verification before larger Naira rails |
-| **PIN** | Sensitive actions confirm on a secure web PIN page (not typed into WhatsApp) |
-
-Primary corridor today: **NGN ↔ USDC/USDT**. Expansion to more African currencies is on the roadmap.
-
----
-
-## Supported networks
-
-Sendra credits and moves stablecoins across multiple chains from the same WhatsApp account:
-
-| Network | Role |
-|---|---|
-| **Aptos** | Core wallet, swaps (Panora), gasless sends where configured |
-| **Arc** | USDC deposits, sends, and NGN off-ramp (USDC as gas) |
-| **Stellar** | Shared deposit pool + per-user C-address spending |
-| **Solana / Base / Arbitrum / BNB** (and related) | Cross-chain receive via bridge / deposit flows |
-
-Exact asset + chain pairs depend on live ramp and bridge routing (Centiiv, 1Click, Daya, and chain indexers).
-
----
-
-## Why Arc
-
-On Arc, **USDC is the gas token**. That means a user who only holds USDC can receive, send, and cash out without needing a second token for fees — which matches how Sendra users already think about “dollars in chat.”
-
-Sendra’s Arc path includes:
-
-- Per-user Arc addresses and inbound USDC indexing
-- Arc USDC sends after web PIN confirm
-- Arc → NGN off-ramp through the same Centiiv settlement rails used elsewhere
-
----
-
-## Non-custodial model (keys)
-
-Sendra is designed so **users own their on-chain keys**; the product orchestrates UX, ramps, and signing services.
-
-| Step | Who holds / controls what |
-|---|---|
-| Account creation | A wallet is created for the user; the private key is encrypted at rest (AES-256-GCM) and only decrypted inside the signing services to execute the user’s confirmed action |
-| Receiving USDC/USDT | Funds land on the **user’s** chain address (or Stellar memo / pool credit mapped to that user) |
-| Send / swap / sell (on-chain leg) | User confirms with PIN on the web page → PHP backend calls the internal signer (`aptos-service` / `stellar-service` / `arc-service`) → transaction is submitted from the user’s key material |
-| NGN on-ramp / off-ramp | Fiat conversion is handled by **regulated ramp partners** (e.g. Centiiv, Daya). During that leg, settlement follows the partner’s custody and compliance model; Sendra does not operate as the user’s bank |
-| PIN | Verified on HTTPS pages (`confirm-pin-v2.php`); WhatsApp never accepts the 6-digit PIN as a chat message |
-
-Never commit real `.env` files, private keys, seed phrases, or webhook secrets to this repository.
-
----
-
-## High-level architecture
+## Server layout
 
 ```text
-WhatsApp (Meta Cloud API)
-        │
-        ▼
-   webhook.php  ──► aptos-v2 Kernel (step router)
-        │              buy / sell / send / swap / …
-        ▼
-   MySQL (users, pending_transactions, history, deposits)
-        │
-        ├── web PIN pages (confirm-pin-v2.php, KYC, security questions)
-        ├── ramp webhooks (Centiiv, Daya, Paystack, …)
-        ├── chain indexers / pollers (Aptos, Stellar pool, Arc, 1Click)
-        └── signing microservices (localhost only)
-              ├── aptos-service   :3001
-              ├── stellar-service :3002
-              └── arc-service     :3003
+/var/www/sendra/
+├── app/                 LIVE PHP app, aptos-service, stellar-service, arc-service, crons
+├── public/              Nginx document root for usesendra.com
+├── ip-default/          Bare-IP default vhost (static, no PHP)
+├── wallet/              Copy of app. Not served. Ignore for fixes.
+└── logistics/           Copy of app. Not served. Ignore for fixes.
 ```
 
-**Stack:** PHP 8.2 (WhatsApp bot + webhooks + admin APIs), Node.js signers (Aptos TS, Stellar, Arc/viem), MySQL, Nginx, PM2, React admin / wallet client SPAs.
+| Surface | URL | Backing path |
+|---|---|---|
+| Marketing site | `https://usesendra.com` | `/var/www/sendra/public` (`index.html`) |
+| Wallet client SPA | `https://usesendra.com/client` | `/var/www/sendra/public/client` |
+| WhatsApp webhook | `https://usesendra.com/webhook.php` | `/var/www/sendra/app/webhook.php` |
+| Nodit / Aptos indexer | `https://usesendra.com/nodit.php` | `/var/www/sendra/app/nodit.php` |
+| Centiiv webhook | `https://usesendra.com/CentiivWebhook.php` | `/var/www/sendra/app/CentiivWebhook.php` |
+| Daya webhook | `https://usesendra.com/DayaWebhook.php` | `/var/www/sendra/app/DayaWebhook.php` |
+| PIN (legacy / v2) | `/confirm-pin.php`, `/confirm-pin-v2.php` | matching files in `app/` |
+| KYC | `/kyc-verify.php` | `app/kyc-verify.php` |
+| Aptos admin API | `https://usesendra.com/aptos/api/` | `public/aptos/api/index.php` → `app/aptos-admin-api` |
+| Logistics admin API | `https://usesendra.com/logistics/api/` | `public/logistics/api/index.php` → `app/logistics-admin-api` |
+| Aptos admin SPA | `/aptos/admin` | `/var/www/sendra/public/aptos/admin` |
+| Logistics admin SPA | `/logistics/admin` | `/var/www/sendra/public/logistics/admin` |
+| Aptos signer | `http://127.0.0.1:3001` | PM2 `aptos-service` → `app/aptos-service/dist/index.js` |
+| Stellar signer | `http://127.0.0.1:3002` | PM2 `stellar-service` → `app/stellar-service/src/index.js` |
+| Arc signer | `http://127.0.0.1:3003` | PM2 `arc-service` → `app/arc-service/src/index.js` |
+| Bare IP :80 | default server | `/var/www/sendra/ip-default` (no PHP) |
 
----
+Nginx site: `/etc/nginx/sites-available/usesendra.com`. Only the exact PHP
+locations above are executed. Any other `*.php` under `public/` returns 404.
+PHP-FPM is 8.2 (`unix:/run/php/php8.2-fpm.sock`).
 
-## Repository map
+`freeze-account.php` is the exception that runs from `public/`, not `app/`.
+
+## Code map (`/var/www/sendra/app`)
+
+| Path | Role |
+|---|---|
+| `webhook.php` | Meta WhatsApp webhook and a few query-string actions |
+| `confirm-pin.php`, `confirm-pin-v2.php` | PIN pages. v2 is web-only; chat does not accept a 6-digit PIN |
+| `kyc-verify.php` | KYC page |
+| `nodit.php`, `aptos_indexer_webhook.php` | Aptos deposit / indexer callbacks |
+| `CentiivWebhook.php` | Centiiv fiat on-ramp, off-ramp, intermediary disburse |
+| `DayaWebhook.php` | Daya ramp callback |
+| `PaystackWebhook.php` | Paystack |
+| `monitor.php` | Anomaly cron (large tx, velocity, failure spike, aptos-service and arc-service health) |
+| `aptos-v2/` | Live Aptos WhatsApp bot (step router). Read `aptos-v2/README.md` |
+| `src/Controllers` | Logistics webhook controller and older entry logic |
+| `src/Services` | Centiiv, 1Click, Daya, Panora, Stellar pool indexer, Arc USDC indexer, buy quotes, KYC, WhatsApp |
+| `src/Steps` | Logistics step router (not the Aptos bot) |
+| `src/scripts` | Cron pollers and manual recovery scripts |
+| `scripts/` | Shell wrappers that run a PHP job four times a minute |
+| `config/Bots.php` | WhatsApp phone-number id → bot name + database |
+| `config/Database.php`, `config/bootstrap_env.php` | DB and `.env` |
+| `aptos-service/` | Node signer. Built output is `dist/index.js`. Port 3001 |
+| `stellar-service/` | Node C-wallet signer. Runs `src/index.js` directly. Port 3002 |
+| `arc-service/` | Node Arc USDC signer (viem). Runs `src/index.js` directly. Port 3003 |
+| `aptos-admin-api/`, `logistics-admin-api/` | Admin JSON APIs included by `public/*/api/index.php` |
+| `admin/`, `aptos-admin/` | Admin SPA sources. Served builds live under `public/` |
+| `migrations/` | SQL migrations |
+| `var/log/` | App logs written by PHP (indexer webhook, post-PIN offramp) |
+| `var/ramp_health.json` | Last Centiiv / 1Click / NEAR probe (`cron_ramp_health.php`) |
+| `var/sendra_intermediary_disburse/` | Idempotency files for Centiiv intermediary bank disburse |
+
+### Aptos v2 request path
 
 ```text
-.
-├── webhook.php, CentiivWebhook.php, DayaWebhook.php, …
-├── aptos-v2/           Live WhatsApp money bot (step router)
-├── src/                Shared services, logistics bot, cron scripts
-├── aptos-service/      Aptos signer + key encryption
-├── stellar-service/    Stellar C-wallet signer
-├── arc-service/        Arc USDC signer (viem)
-├── confirm-pin*.php    Web PIN confirmation
-├── kyc-verify.php      KYC flow
-├── migrations/         SQL migrations
-├── aptos-admin/        Admin SPA (source)
-├── aptos-admin-api/    Admin JSON API
-├── admin/              Legacy / logistics admin SPA source
-└── docs/               Architecture and policy notes
+WhatsApp
+  -> webhook.php
+  -> aptos-v2 Bootstrap/Kernel.php
+  -> in-progress users.chat_context step, or IntentRouter for a new command
+  -> Steps/* (Buy, Sell, Send, Swap, …)
+  -> pending_transactions and/or buy_quote_jobs
+  -> PIN page confirm-pin-v2.php
+  -> aptos-service :3001, stellar-service :3002, or arc-service :3003
+  -> cron pollers finish the provider leg and send the receipt
 ```
 
-Sibling copies used only on the production host (`wallet/`, `logistics/`) are **not** part of this repo. The marketing site and static client live separately under the public web root.
+Logistics WhatsApp uses `LogisticsMessageController` unless
+`APTOS_V2_TEST_ON_LOGISTICS=1`, which sends that number through the Aptos v2 Kernel.
 
----
+Shared integrations stay in `src/Services` (Centiiv, 1Click, Daya, Panora, vouchers, KYC).
 
-## Product surfaces
+## Processes and cron
 
-| Surface | Purpose |
+PM2 user is `sendra` (`pm2 list`, `pm2 logs <name>`). Logs:
+`/home/sendra/.pm2/logs/aptos-service-*.log`, `stellar-service-*.log`, and `arc-service-*.log`.
+
+Root crontab (live). All commands use `/var/www/sendra/app`:
+
+| Schedule | Command | Log |
+|---|---|---|
+| every 5 min | `monitor.php` | `/var/log/sendra-monitor.log` |
+| every minute, 4× | `scripts/run_indexer_poller_15s.sh` | `/var/log/sendra-indexer-poller.log` |
+| every minute, 4× | `scripts/run_buy_quote_worker_15s.sh` | `/var/log/sendra_buy_quote_poll.log` |
+| every minute, 4× | `scripts/run_stellar_pool_index_15s.sh` | `/var/log/sendra_stellar_pool_index.log` |
+| every minute, 4× | `scripts/run_arc_index_15s.sh` | `/var/log/sendra_arc_index.log` |
+| every minute | `src/scripts/cron_oneclick_offramp_poll.php` | `/var/log/oneclick_poll.log` |
+| every minute | `src/scripts/cron_oneclick_onramp_poll.php` | `/var/log/oneclick_onramp_poll.log` |
+| every minute | `src/scripts/cron_daya_ramp_poll.php` | `/var/log/daya_ramp_poll.log` |
+| every 2 min | `src/scripts/cron_ramp_health.php` | `/var/log/sendra_ramp_health.log` |
+| 02:10 daily | `scripts/db_dump_daily.sh` | `/var/log/sendra-db-dump.log` |
+
+`src/scripts/cron_oneclick_deposit_poll.php` (Solana / cross-chain deposit rows)
+exists in the repo and is **not** in this crontab. If those `tx_type`s are
+stuck, the poller is not running unless something else invokes it.
+
+Restart signers (from the `sendra` user):
+
+```bash
+pm2 restart aptos-service
+pm2 restart stellar-service
+pm2 restart arc-service
+curl -sS http://127.0.0.1:3001/health
+curl -sS http://127.0.0.1:3002/health
+curl -sS http://127.0.0.1:3003/health
+```
+
+`aptos-service` must be rebuilt (`npm run build` in `app/aptos-service`) before
+a TypeScript change is live. `stellar-service` and `arc-service` run `src/index.js` with no build step.
+
+## Databases
+
+Credentials are in `/var/www/sendra/app/.env`. Do not print them.
+
+| Bot | Env keys | Default name | Used for |
+|---|---|---|---|
+| Aptos / Sendra money | `APTOS_DB_HOST`, `APTOS_DB_NAME`, `APTOS_DB_USER`, `APTOS_DB_PASS` | `sendra_db` | users, pending rows, ledger |
+| Logistics | `LOGISTICS_DB_*` | `sendra_logistics_db` | logistics bot only |
+
+`config/Bots.php` maps `WHATSAPP_APTOS_PHONE_NUMBER_ID` and
+`WHATSAPP_LOGISTICS_PHONE_NUMBER_ID` to those databases. Phone numbers in
+`users.phone_number` and `pending_transactions.user_phone` are digits only,
+no `+` (`080…` is stored as `23480…`).
+
+```bash
+cd /var/www/sendra/app
+set -a && source .env && set +a
+mysql -h "$APTOS_DB_HOST" -u "$APTOS_DB_USER" -p"$APTOS_DB_PASS" "$APTOS_DB_NAME"
+```
+
+## Debugging a stuck transaction
+
+Read rows and logs first. Do not `UPDATE` status, do not run the recovery
+scripts below, and do not send WhatsApp, unless the user asked for that action.
+
+`/var/www/html/php-debug.log` is very large. Search it; do not open it whole.
+
+### 1. Find the user and the row
+
+```sql
+SELECT Id, phone_number, chat_context, aptos_address, stellar_address, updated_at
+FROM users
+WHERE phone_number IN ('2348012345678', '08012345678')
+LIMIT 5;
+
+SELECT id, tx_type, status, amount, currency, tx_hash, recipient_address,
+       created_at, expires_at, LEFT(human_description, 4000) AS meta
+FROM pending_transactions
+WHERE user_phone = '2348012345678'
+ORDER BY created_at DESC
+LIMIT 15;
+
+SELECT id, direction, activity_type, amount, currency, status, tx_hash, created_at
+FROM transaction_history
+WHERE user_phone = '2348012345678'
+ORDER BY created_at DESC
+LIMIT 15;
+```
+
+Search by provider id when that is all you have (Centiiv order id, 1Click
+deposit address, tx hash). `human_description` is a JSON string:
+
+```sql
+SELECT id, tx_type, status, created_at, LEFT(human_description, 2000) AS meta
+FROM pending_transactions
+WHERE human_description LIKE '%ORDER_OR_HASH%'
+   OR tx_hash = 'HASH'
+   OR id = 'PENDING_ID'
+ORDER BY created_at DESC
+LIMIT 10;
+```
+
+`users.chat_context` is the in-progress WhatsApp step (`flow` + `step`). A user
+who never reached PIN often has a step set and a `pending` row with no provider id.
+
+### 2. Read `status` and `tx_type`
+
+`pending_transactions.status` values used by the app: `pending`, `processing`,
+`confirmed`, `completed`, `failed`, `cancelled`, `expired`.
+
+| `tx_type` | What it is | Who advances it |
+|---|---|---|
+| `onramp_oneclick_centiiv` | Buy: NGN in via Centiiv, 1Click bridge onto Aptos | `cron_oneclick_onramp_poll.php` while `status IN ('pending','confirmed')` and JSON `need_oneclick_poll` is true. Aptos indexer can also complete it |
+| `onramp_daya_aptos` | Buy via Daya | `cron_daya_ramp_poll.php` (last 48h, `pending`/`confirmed`) and `DayaWebhook.php` |
+| `offramp_oneclick_centiiv`, `offramp_panora_oneclick_centiiv` | Sell: Aptos → 1Click → Centiiv NGN | `cron_oneclick_offramp_poll.php` while `status = 'confirmed'` and `need_oneclick_poll` |
+| `offramp_stellar_centiiv` | Sell: Stellar C → Centiiv | same offramp poller, plus Centiiv webhook |
+| `offramp_arc_centiiv` | Sell: Arc USDC → Centiiv | same offramp poller, plus Centiiv webhook |
+| `onramp_oneclick_centiiv` with `dest_chain=arc` | Buy: NGN in via Centiiv, USDC paid to the user's Arc address | Arc indexer sends the credit message and the buy receipt. No 1Click poll |
+| `offramp_daya_aptos` | Sell via Daya | Daya poller + webhook |
+| `onramp_daya_polymarket` | Polymarket on-ramp | Daya / polymarket services |
+| `transfer` | Send stablecoins | PIN → `aptos-service`, `stellar-service`, or `arc-service`. No cron |
+| `panora_wallet_swap` | USDT ↔ USDC | PIN → Aptos signer. No cron |
+| `voucher_escrow_fund` | Voucher escrow | PIN → signer |
+| `deposit_1click_solana`, `deposit_1click_crosschain` | Inbound cross-chain deposit | `cron_oneclick_deposit_poll.php`, which is **not** on the live crontab |
+
+`buy_quote_jobs` (table from `migrations/20260612_buy_quote_jobs.sql`) is the
+queue before a buy row exists. Status enum: `pending`, `processing`, `done`,
+`failed`, `cancelled`. Worker: `run_buy_quote_worker_15s.sh`.
+
+`stellar_pool_deposits` is inbound Stellar USDC/USDT paid to the shared G with
+the user’s memo. Statuses include `pending`, `failed`, `unmatched`, `credited`.
+Worker: `run_stellar_pool_index_15s.sh`.
+
+`arc_deposits` is inbound Arc USDC paid to a user's `arc_address`. The indexer
+stores `arc_indexer_state.last_block` and only reads system `Transfer` logs
+(18 decimals). Worker: `run_arc_index_15s.sh`.
+
+### 3. Interpret the JSON (`human_description`)
+
+| Field | Meaning |
 |---|---|
-| WhatsApp bot | Primary UX for money movement |
-| Web PIN + KYC pages | Confirmation and compliance |
-| Admin dashboards | Ops, monitoring, user support |
-| Wallet client | Optional web wallet / Aptos Connect flows |
-| Marketing site | [usesendra.com](https://usesendra.com) |
+| `need_oneclick_poll` | `true` means the 1Click cron should still be calling 1Click. `false` means it stopped on purpose |
+| `oneclick_swap_status` | Provider status: `SUCCESS`, `PENDING_DEPOSIT`, `INCOMPLETE_DEPOSIT`, `FAILED`, `REFUNDED`, `NOT_FOUND` (3× HTTP 404) |
+| `oneclick_404_count` | Consecutive 1Click 404s. At 3 the offramp poller clears `need_oneclick_poll` |
+| `oneclick_bridge_user_notified` | User already told about a bridge problem; poller skips the row |
+| `indexer_deposit_notified`, `buy_receipt_sent`, `sell_receipt_sent` | Chain leg or receipt already done. On-ramp poller skips when both indexer notify and buy receipt are set |
+| `daya_funding_account_id` | Daya account the poller matches deposits against |
+| `daya_completed_notified` | Daya completion already sent |
+| `oneclick_deposit_memo` | Memo passed to 1Click `getStatus` |
 
----
+There is no 1Click manual-refund API in this repo. `NOT_FOUND` / `REFUNDED` /
+`FAILED` needs a human decision, not a status flip.
 
-## Local / deploy notes
+A row is stuck when it is old and still matches a poller filter:
 
-1. **Do not** copy production `.env` files into git. Configure secrets only on the server or in a private secret store.
-2. PHP deps: `composer install`
-3. Aptos signer: `cd aptos-service && npm install && npm run build`
-4. Stellar / Arc signers: `npm install` in each service directory; they run `src/index.js` directly
-5. Point Meta WhatsApp webhooks at `webhook.php`, and ramp webhooks at the matching PHP endpoints
-6. Run DB migrations under `migrations/`
-7. Process managers: PHP-FPM + Nginx for HTTP; PM2 for the three Node signers; cron for pollers/indexers under `scripts/` and `src/scripts/`
+- Buy: `onramp_oneclick_centiiv`, status `pending` or `confirmed`, `need_oneclick_poll` true, and no `buy_receipt_sent`.
+- Sell: offramp `tx_type` above, status `confirmed`, `need_oneclick_poll` true.
+- Daya: `onramp_daya_aptos` or `offramp_daya_aptos`, status `pending` or `confirmed`, none of the receipt/notified flags, and `created_at` within 48 hours. Older than 48h is invisible to the Daya poller.
+- Quote: `buy_quote_jobs.status` in `pending` or `processing` past `expires_at`, or `processing` with an old `claimed_at` (worker died after claim).
+- Stellar receive: `stellar_pool_deposits.status` in `pending`, `failed`, or `unmatched`. `unmatched` means the memo did not map to a user. Read the `error` column.
+- Arc receive: `arc_indexer_state.last_block` should move forward. A missing credit is a log the indexer has not passed yet, or a `transaction_history` row that already has that `tx_hash` (internal send already notified the recipient).
 
-Required environment groups (names only — values stay private):
+`confirmed` on a send/swap usually means the signer already submitted. Check
+`tx_hash` on the explorer and `transaction_history` before treating it as stuck.
 
-- Meta WhatsApp (`WHATSAPP_*`, `META_APP_SECRET`)
-- Database (`APTOS_DB_*`, `LOGISTICS_DB_*`)
-- Signer auth (`INTERNAL_API_SECRET`, `ENCRYPTION_KEY`)
-- Ramps (`CENTIIV_*`, `DAYA_*`, `PAYSTACK_*`, 1Click / bridge keys)
-- Chain RPCs and indexer credentials
+### 4. Logs, in this order
 
----
+```bash
+# Is the poller actually running? Each of these should have a line from the last minute.
+tail -n 30 /var/log/oneclick_onramp_poll.log
+tail -n 30 /var/log/oneclick_poll.log
+tail -n 30 /var/log/daya_ramp_poll.log
+tail -n 30 /var/log/sendra_buy_quote_poll.log
+tail -n 30 /var/log/sendra_stellar_pool_index.log
+tail -n 30 /var/log/sendra_arc_index.log
 
-## Security expectations for contributors
+# Provider health cache written every 2 minutes
+python3 -m json.tool /var/www/sendra/app/var/ramp_health.json | head -80
 
-- Never commit `.env`, `.env.example`, `.env.operator`, keys, SQL dumps, or customer KYC packages
-- Never paste private keys, seed phrases, or live balances into issues, screenshots, or demos
-- Prefer rotating any credential that may have appeared in an old private backup
-- Treat recovery / disburse scripts as production-breaking: they move money and message users
+# Search by phone, pending id, order id, or tx hash. php-debug.log is huge.
+rg -n "PENDING_ID|2348012345678|ORDER_ID" /var/www/html/php-debug.log | tail -n 50
 
----
+# webhook.php does not set error_log (that ini line is commented). FPM catches those.
+rg -n "WEBHOOK|PIN_CONFIRM|PENDING_ID" /var/log/fpm-php.www.log | tail -n 40
 
-## Status
+# Signer and post-PIN
+tail -n 80 /home/sendra/.pm2/logs/aptos-service-error.log
+tail -n 80 /home/sendra/.pm2/logs/stellar-service-error.log
+tail -n 80 /home/sendra/.pm2/logs/arc-service-error.log
+tail -n 40 /var/www/sendra/app/var/log/offramp_after_pin.log
+tail -n 40 /var/www/sendra/app/var/log/aptos-indexer-webhook.log
+tail -n 20 /var/log/nginx/error.log
+```
 
-Sendra is live in production on WhatsApp and is demoing on **Arc Nigeria Builder Office Hours**. This repository is the application source for review — not a grant, investment, or custody offering.
+`SENDRA_PHP_ERROR_LOG` in `app/.env` points CLI and cron `error_log()` at
+`/var/www/html/php-debug.log`. `CentiivWebhook.php` sets that path itself.
+`webhook.php` relies on the FPM pool log `/var/log/fpm-php.www.log`.
 
----
+Silence in a poller log (no timestamp for several minutes) means cron or PHP
+startup failed. A fresh timestamp plus the row still `need_oneclick_poll` means
+1Click is still non-terminal (`PENDING_DEPOSIT` and similar). Check
+`oneclick_swap_status` in the JSON and `var/ramp_health.json`.
 
-## License / contact
+Signer health:
 
-Proprietary — All rights reserved unless otherwise noted.
+```bash
+curl -sS -m 5 -o /dev/null -w "aptos %{http_code}\n" http://127.0.0.1:3001/health
+curl -sS -m 5 -o /dev/null -w "stellar %{http_code}\n" http://127.0.0.1:3002/health
+curl -sS -m 5 -o /dev/null -w "arc %{http_code}\n" http://127.0.0.1:3003/health
+```
 
-Product: [usesendra.com](https://usesendra.com) · WhatsApp: [+234 814 411 1831](https://wa.me/2348144111831)
+`monitor.php` alerts when aptos-service or arc-service is not HTTP 200. Stellar is not in that check.
+
+### 5. Stellar receive vs spend
+
+| Address | Role |
+|---|---|
+| Operator G | One classic account. Deploys each user C, pays XLM fees, receives deposits (G + memo), sweeps to the user’s C |
+| User C | One `simple_account` per user. Balance is on the SAC. Spends do not use the user’s XLM |
+
+Deposit path: payment to G with memo → `SendraStellarPoolIndexerService` →
+`stellar_pool_deposits` → `POST /transactions/sweep-to-c` on stellar-service.
+
+Spend path: after PIN, stellar-service submits a SAC `transfer` from the user’s
+C. G is the fee source. The C authorizes with the per-user Ed25519 stored
+encrypted by stellar-service. Compromising G does not spend balances already on
+user Cs.
+
+Code: `stellar-service/`, `src/Services/SendraStellarPoolIndexerService.php`,
+`aptos-v2/src/Support/Stellar*.php`. Operator secret:
+`stellar-service/.env.operator` (do not print it).
+
+Internal routes (header `X-Internal-Secret`): `GET /health`,
+`POST /accounts/create`, `POST /accounts/balance`,
+`POST /transactions/execute-gasless`, `POST /transactions/sweep-to-c`.
+
+Aptos signer routes: `GET /health`, `POST /accounts/create`,
+`POST /transactions/execute`.
+
+### 6. Arc receive vs spend
+
+USDC only. Each user has one EVM address in `users.arc_address`. There is no shared deposit account and no memo.
+
+| Piece | Role |
+|---|---|
+| User address | Receive address, Centiiv on-ramp destination, and the key that signs sends |
+| USDC ERC-20 | `0x3600000000000000000000000000000000000000` (6 decimals). Gas is the same USDC balance (native 18 decimals) |
+| Indexer | System emitter `0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE` only. Do not also index the ERC-20 address |
+
+Buy: Centiiv `network: ARC`, USDC paid to `arc_address`. The indexer sends the credit WhatsApp and `SendraBuyReceiptDelivery` sends the buy receipt when the on-chain amount matches the pending buy. The Centiiv buy webhook does not send the Aptos “still converting” message for Arc.
+
+Sell: `offramp_arc_centiiv`. After PIN, `arc-service` sends USDC to Centiiv’s temporary Arc address. The bank receipt is the existing Centiiv webhook (`FULFILLED`, or the intermediary disburse webhook when that payout path is on). There is no Arc-specific webhook event.
+
+Internal send: after PIN the sender gets “Arc transfer confirmed” and the recipient gets “You received …”. The indexer skips a second credit message when `transaction_history` already has that tx hash.
+
+Code: `arc-service/`, `src/Services/SendraArcIndexerService.php`, `aptos-v2/src/Support/Arc*.php`, `aptos-v2/src/Services/Sell/NativeArcOfframpExecutionService.php`. Encryption key is the same `ENCRYPTION_KEY` / `NEW_ENCRYPTION_KEY` as the other signers (loaded from `stellar-service/.env` when it is not in `app/.env`).
+
+Internal routes (header `X-Internal-Secret`): `GET /health`, `POST /accounts/create`, `POST /accounts/balance`, `POST /transactions/execute`.
+
+### 7. Recovery scripts (side effects)
+
+These live in `app/src/scripts`. They talk to providers and can message the user
+on WhatsApp. Run one only when the user asked to repair that case. Working
+directory: `/var/www/sendra/app`.
+
+| Script | Use |
+|---|---|
+| `recover_intermediary_disburse.php <centiiv_order_id> [phone]` | Centiiv order fulfilled but the bank disburse webhook was missed |
+| `manual_centiiv_disburse.php` | Manual Centiiv disburse |
+| `run_offramp_after_pin.php` | Re-enter post-PIN sell execution |
+| `resend_buy_receipt.php` | Resend a buy receipt for `onramp_oneclick_centiiv` or `onramp_daya_aptos` |
+| `resend_receipt.php` | Resend a receipt |
+| `debug_buy_quote_once.php` | One buy-quote worker pass |
+
+Idempotency files for intermediary disburse:
+`app/var/sendra_intermediary_disburse/<order>.json`. If a file exists, the
+webhook treats that order as already queued.
+
+## Other logs and flags
+
+| Path | What |
+|---|---|
+| `/var/log/sendra-monitor.log` | Large tx, velocity, failure spike, aptos-service down |
+| `/var/log/sendra_ramp_health.log` | Probe summary line |
+| `app/var/ramp_health.json` | Same probe as JSON. Sell UI reads this |
+| `/var/log/php8.2-fpm.log` | FPM master |
+| `/var/log/nginx/error.log` | Nginx |
+
+Flags in `app/.env`:
+
+- Aptos WhatsApp always uses the v2 Kernel (`config/Bots.php` controller `AptosV2Kernel`).
+- `APTOS_V2_TEST_ON_LOGISTICS=1` routes the logistics number into v2.
+- `APTOS_V2_PUBLIC_BASE_URL` is the origin for v2 PIN and KYC links.
+- `SENDRA_ONECLICK_ONRAMP_POLL=0` disables the buy 1Click poller.
+- `SENDRA_STELLAR_POOL_INDEX=0` disables the Stellar G+memo indexer.
+- `SENDRA_ARC_INDEX=0` disables the Arc USDC indexer.
+- `ARC_SERVICE_URL` defaults to `http://127.0.0.1:3003`. `ARC_RPC_URL` defaults to `https://rpc.mainnet.arc.io`.
+- `SENDRA_RAMP_HEALTH_CACHE` overrides the ramp health JSON path.
+
+## Safe debugging rules
+
+- Read logs, DB rows, and code before changing state.
+- Do not send user messages or trigger payouts unless the user asked.
+- Do not assume a flow is still on a legacy controller. Aptos chat is v2. Confirm with `config/Bots.php` and `aptos-v2/src/Bootstrap/Kernel.php`.
+- Fix production in `/var/www/sendra/app` (and `public/` only for assets or the two API front controllers).
+- Delete temporary debug files when you are done.
+- Provider secrets and `.env` stay out of chat output and out of commits.

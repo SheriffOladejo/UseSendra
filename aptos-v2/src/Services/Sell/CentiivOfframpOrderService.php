@@ -142,6 +142,13 @@ final class CentiivOfframpOrderService
             $toFiat = 'NGN';
         }
 
+        // BoundlessPay XOF must never create Centiiv orders — funding is BoundlessPay VA checkout.
+        if ($toFiat === 'XOF' || strtolower((string) ($sellCtx['payout_rail'] ?? '')) === 'boundlesspay') {
+            throw new \RuntimeException(
+                'BoundlessPay XOF payouts must not open Centiiv conversion orders (use VA checkout funding).'
+            );
+        }
+
         $body = [
             'fromAsset' => $fromAsset,
             'toAsset' => $toFiat,
@@ -169,8 +176,16 @@ final class CentiivOfframpOrderService
             $body['metadata']['liquidity_provider'] = $lp;
         }
         $refundPayin = trim((string) ($sellCtx['refund_address'] ?? ''));
+        $network = strtoupper((string) $body['network']);
         if ($refundPayin === '') {
-            $refundPayin = SendraOfframpBridge::centiivRefundAddressForNetwork((string) $body['network']);
+            $refundPayin = SendraOfframpBridge::centiivRefundAddressForNetwork($network);
+        }
+        // Stellar Centiiv rejects contract (C…) refunds — coerce to configured G….
+        if (($network === 'STELLAR' || $network === 'XLM')
+            && $refundPayin !== ''
+            && preg_match('/^C[A-Z2-7]{55}$/', strtoupper($refundPayin)) === 1
+        ) {
+            $refundPayin = SendraOfframpBridge::centiivRefundAddressForNetwork('STELLAR');
         }
         if ($refundPayin !== '') {
             $body['refundAddress'] = $refundPayin;

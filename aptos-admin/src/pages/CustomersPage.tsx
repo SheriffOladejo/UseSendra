@@ -108,9 +108,16 @@ export function CustomersPage() {
                       <Badge variant={kycToVariant(row.kycStatus)}>{row.kycStatus}</Badge>
                     </td>
                     <td className="px-6 py-4 font-mono text-gray-600">
-                      <span className="inline-flex items-center">
-                        {row.walletShort}
-                        <CopyButton value={row.wallet} />
+                      <span className="inline-flex flex-col gap-0.5">
+                        <span className="inline-flex items-center">
+                          {row.walletShort}
+                          {row.wallet ? <CopyButton value={row.wallet} /> : null}
+                        </span>
+                        {row.walletType && row.walletType !== 'none' ? (
+                          <span className="text-[11px] font-sans text-sendra-muted">
+                            {row.walletType === 'passkey' ? 'Passkey' : 'Custodial'}
+                          </span>
+                        ) : null}
                       </span>
                     </td>
                     <td className="px-6 py-4">

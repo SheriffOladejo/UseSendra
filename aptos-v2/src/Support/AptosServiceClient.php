@@ -81,7 +81,32 @@ final class AptosServiceClient
      */
     public function executeGasless(array $payload, int $timeoutSeconds = 45): array
     {
-        $ch = curl_init('http://127.0.0.1:3001/transactions/execute-gasless');
+        return $this->postAuthJson('http://127.0.0.1:3001/transactions/execute-gasless', $payload, $timeoutSeconds);
+    }
+
+    /**
+     * Submit a browser passkey-signed fee-payer tx via SmoothSend.
+     *
+     * @param array{
+     *   transaction_bcs: string,
+     *   sender_authenticator_bcs: string,
+     *   sender_address: string,
+     *   function_name?: string
+     * } $payload
+     * @return array<string, mixed>
+     */
+    public function submitPasskey(array $payload, int $timeoutSeconds = 90): array
+    {
+        return $this->postAuthJson('http://127.0.0.1:3001/transactions/submit-passkey', $payload, $timeoutSeconds);
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     * @return array<string, mixed>
+     */
+    private function postAuthJson(string $url, array $payload, int $timeoutSeconds): array
+    {
+        $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
             CURLOPT_POSTFIELDS => json_encode($payload),

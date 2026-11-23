@@ -26,6 +26,8 @@ final class HelpStep extends AbstractStep
             "📥 *Deposit address* — `receive`\n" .
             "📜 *History* — `history`\n" .
             "🔐 *Change PIN* — `change pin`\n" .
+            "🔑 *Opt in passkey* — `opt in passkey` (one Face ID → Aptos, Stellar & Arc)\n" .
+            "🔓 *Opt out passkey* — `opt out passkey` (back to custodial PIN)\n" .
             "❌ *Cancel pending tx* — `cancel`\n" .
             "📋 *Main menu* — `menu`\n\n" .
             "PINs are entered on our secure web page — never type your PIN in this chat.\n\n" .

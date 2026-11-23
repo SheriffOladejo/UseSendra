@@ -48,8 +48,7 @@ final class BankService
             || (str_starts_with($accountNumber, '07') && (empty($bankNameGuess) || str_contains($bankGuessLower, 'pesa')));
 
         $isXofMoMo = $fiat === 'XOF'
-            || str_starts_with($accountNumber, '229')
-            || str_starts_with($accountNumber, '228')
+            || \AptosV2\Support\XofCorridorCatalog::isSupportedDial($accountNumber)
             || str_contains($bankGuessLower, 'momo')
             || str_contains($bankGuessLower, 'cfa');
 
@@ -73,10 +72,14 @@ final class BankService
                 $code = 'ORANGE';
             } elseif (str_contains($bankGuessLower, 'wave')) {
                 $code = 'WAVE';
-            } elseif (in_array($netGuess, ['TMONEY', 'MOOV', 'MIXX', 'MIIX', 'YAS', 'MTN', 'ORANGE', 'WAVE'], true)) {
+            } elseif (str_contains($bankGuessLower, 'free')) {
+                $code = 'FREE';
+            } elseif (in_array($netGuess, ['TMONEY', 'MOOV', 'MIXX', 'MIIX', 'YAS', 'MTN', 'ORANGE', 'WAVE', 'FREE'], true)) {
                 $code = $netGuess === 'YAS' ? 'MIXX' : $netGuess;
             } else {
-                $code = 'TMONEY';
+                $countryHint = \AptosV2\Support\XofCorridorCatalog::countryCodeFromPhone($accountNumber) ?? 'TG';
+                $resolved = \AptosV2\Support\XofCorridorCatalog::resolveNetworkCode($countryHint, $bankNameGuess);
+                $code = $resolved ?? ($countryHint === 'BJ' ? 'MTN' : 'TMONEY');
             }
         } else {
             $code = SendraCentiivRampService::resolveBankCode($bankNameGuess, $banks);
@@ -125,13 +128,7 @@ final class BankService
                 $acctName = 'M-Pesa User (' . $accountNumber . ')';
                 $vdata = ['accountName' => $acctName, 'bankName' => $bankNameGuess !== '' ? $bankNameGuess : 'M-Pesa'];
             } elseif ($isXofMoMo || $fiat === 'XOF') {
-                $netName = match ($code) {
-                    'TMONEY' => 'TMoney',
-                    'MOOV' => 'Moov',
-                    'MIXX', 'YAS' => 'Mixx by Yas',
-                    'MTN' => 'MTN',
-                    default => ucfirst(strtolower($code)),
-                };
+                $netName = \AptosV2\Support\XofCorridorCatalog::networkDisplayName($code);
                 $acctName = 'MoMo User (' . $accountNumber . ')';
                 $vdata = ['accountName' => $acctName, 'bankName' => $netName . ' MoMo'];
             } else {

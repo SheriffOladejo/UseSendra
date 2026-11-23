@@ -27,8 +27,15 @@ class AuthController
      * @param string|null $encryptedPrivateKey  — null for petra users
      * @param string      $accountType          — 'sendra' or 'petra'
      */
-    public function signup($phoneNumber, $username, $aptosAddress, $encryptedPrivateKey = null, $accountType = 'sendra', $isLogistics = false)
-    {
+    public function signup(
+        $phoneNumber,
+        $username,
+        $aptosAddress,
+        $encryptedPrivateKey = null,
+        $accountType = 'sendra',
+        $isLogistics = false,
+        bool $sendWelcome = true
+    ) {
         // Block duplicate phone numbers
         if ($this->userModel->exists($phoneNumber)) {
             return [
@@ -38,8 +45,9 @@ class AuthController
             ];
         }
 
-        // Block duplicate Aptos addresses
-        if ($this->userModel->addressExists($aptosAddress)) {
+        $aptosAddress = is_string($aptosAddress) ? trim($aptosAddress) : '';
+        // Block duplicate Aptos addresses (skip when address deferred to passkey setup)
+        if ($aptosAddress !== '' && $this->userModel->addressExists($aptosAddress)) {
             return [
                 'success' => false,
                 'message' => 'Aptos address already registered',
@@ -47,12 +55,21 @@ class AuthController
             ];
         }
 
-        $userId = $this->userModel->create($phoneNumber, $username, $aptosAddress, $encryptedPrivateKey, $accountType, $isLogistics ? 1 : 0);
+        $userId = $this->userModel->create(
+            $phoneNumber,
+            $username,
+            $aptosAddress !== '' ? $aptosAddress : null,
+            $encryptedPrivateKey,
+            $accountType,
+            $isLogistics ? 1 : 0
+        );
 
         if ($userId) {
             error_log("New {$accountType} user registered: {$username} ({$phoneNumber})");
-            $this->registerNoditDepositWebhooks($phoneNumber, $aptosAddress);
-            if (!$isLogistics) {
+            if ($aptosAddress !== '') {
+                $this->registerNoditDepositWebhooks($phoneNumber, $aptosAddress);
+            }
+            if (!$isLogistics && $sendWelcome) {
                 $this->whatsappService->sendSignupSuccessMessage($phoneNumber, $username);
             }
             return [

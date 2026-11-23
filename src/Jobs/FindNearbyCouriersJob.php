@@ -134,15 +134,19 @@ class FindNearbyCouriersJob
         // The buttons are defined in the template itself (in Meta Business Manager)
         // When clicked, they send the button text/payload back to your webhook
         
-        $this->whatsappService->sendTemplateWithButtons(
-            $driver['phone'],
-            'new_delivery_request', // Template name in Meta
-            [
+        // Delivery dispatch templates intentionally open conversations (paid).
+        $this->whatsappService
+            ->allowOutsideMessagingWindow(true)
+            ->sendTemplateWithButtons(
+                $driver['phone'],
+                'new_delivery_request', // Template name in Meta
+                [
 
-            ],
-            // Optional: Store request_id in session so we know which request they're responding to
-            $this->requestId
-        );
+                ],
+                // Optional: Store request_id in session so we know which request they're responding to
+                $this->requestId
+            );
+        $this->whatsappService->allowOutsideMessagingWindow(false);
     }
 
     /**

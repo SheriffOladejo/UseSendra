@@ -43,7 +43,7 @@ final class QuoteService
         ?string $solanaDestination = null,
     ): array {
         $buySvc = new SendraBuyRampService();
-        $aptos = (string) ($userRow['aptos_address'] ?? '');
+        $aptos = (string) (\AptosV2\Support\AptosAddress::activeFromUser($userRow) ?? '');
         $jobs = $this->quoteJobs();
 
         if ($destChain === 'stellar' || $destChain === 'solana' || $destChain === 'arc') {
@@ -197,7 +197,7 @@ final class QuoteService
         $quote = $buySvc->quoteCryptoBuy(
             $targetCrypto,
             $asset,
-            (string) ($userRow['aptos_address'] ?? ''),
+            (string) (\AptosV2\Support\AptosAddress::activeFromUser($userRow) ?? ''),
             $destChain === 'stellar',
             $destChain === 'solana',
             $destChain === 'arc'
@@ -273,7 +273,7 @@ final class QuoteService
         $quote = $buySvc->quoteNairaBuy(
             $payNgn,
             $asset,
-            (string) ($userRow['aptos_address'] ?? ''),
+            (string) (\AptosV2\Support\AptosAddress::activeFromUser($userRow) ?? ''),
             $destChain === 'stellar',
             $destChain === 'solana',
             $destChain === 'arc'
@@ -349,8 +349,8 @@ final class QuoteService
             'oneclick_dry_quote_data' => $oneclickDry,
             'dest_chain' => in_array($destChain, ['stellar', 'solana', 'arc'], true) ? $destChain : 'aptos',
             'stellar_deposit_memo' => (string) ($userRow['stellar_deposit_memo'] ?? ''),
-            'stellar_address' => (string) ($userRow['stellar_address'] ?? ''),
-            'arc_address' => (string) ($userRow['arc_address'] ?? ''),
+            'stellar_address' => (string) (\AptosV2\Support\StellarAddress::activeFromUser($userRow) ?? ''),
+            'arc_address' => (string) (\AptosV2\Support\ArcAddress::activeFromUser($userRow) ?? ''),
             'aptos_v2' => true,
             'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
         ];

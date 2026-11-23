@@ -46,10 +46,16 @@ $GLOBALS['sendra_centiiv_gets_used'] = 0;
 // Do not gate on expires_at: PHP stores UTC via date() while MySQL NOW() may be local,
 // which caused confirmed off-ramps to never be polled after ~30 minutes.
 $stmt = $db->query("
-    SELECT id, user_phone, recipient_address, human_description, expires_at, tx_type, amount, currency, created_at
+    SELECT id, user_phone, recipient_address, human_description, expires_at, tx_type, amount, currency, created_at, status
     FROM pending_transactions
-    WHERE tx_type IN ('offramp_oneclick_centiiv', 'offramp_panora_oneclick_centiiv', 'offramp_stellar_centiiv', 'offramp_arc_centiiv')
-      AND status = 'confirmed'
+    WHERE (
+            tx_type IN ('offramp_oneclick_centiiv', 'offramp_panora_oneclick_centiiv', 'offramp_stellar_centiiv', 'offramp_arc_centiiv')
+            AND status = 'confirmed'
+          )
+       OR (
+            tx_type = 'deposit_centiiv_direct_offramp'
+            AND status IN ('pending', 'confirmed')
+          )
 ");
 $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -59,6 +65,13 @@ foreach ($rows as $row) {
         continue;
     }
     $txType = (string) ($row['tx_type'] ?? '');
+
+    // Base/Solana/Arbitrum → bank (Centiiv-native): no 1Click hop; poll Centiiv for receipt/admin settle.
+    if ($txType === 'deposit_centiiv_direct_offramp') {
+        sendra_try_recover_centiiv_offramp($centiiv, $wa, $db, $row, $meta);
+        continue;
+    }
+
     if (empty($meta['need_oneclick_poll'])) {
         $tryReceipt = $txType === 'offramp_stellar_centiiv'
             || $txType === 'offramp_arc_centiiv'
@@ -308,6 +321,12 @@ function sendra_try_recover_centiiv_offramp(
             'centiiv_offramp_poll_done_reason' => 'terminal_' . $status,
             'centiiv_last_status' => (string) ($data['status'] ?? $status),
         ]);
+        sendra_centiiv_mark_pending_status(
+            $db,
+            (string) $row['id'],
+            (string) ($row['tx_type'] ?? ''),
+            str_contains($status, 'expir') ? 'expired' : 'failed'
+        );
         echo "centiiv terminal {$status} order={$orderId} id={$row['id']}\n";
 
         return;
@@ -413,6 +432,12 @@ function sendra_try_recover_centiiv_offramp(
             'centiiv_offramp_poll_done_reason' => 'receipt_sent',
             'centiiv_poll_fail_count' => 0,
         ]);
+        sendra_centiiv_mark_pending_status(
+            $db,
+            (string) $row['id'],
+            (string) ($row['tx_type'] ?? ''),
+            'confirmed'
+        );
         echo "receipt recovered order={$orderId} id={$row['id']}\n";
     } catch (\Throwable $e) {
         sendra_centiiv_release_terminal_lock($orderId);
@@ -421,6 +446,28 @@ function sendra_try_recover_centiiv_offramp(
         if ($path !== null) {
             @unlink($path);
         }
+    }
+}
+
+/**
+ * Confirm/fail Base/Solana/Arbitrum direct bank cash-outs once Centiiv settles
+ * so admin OFFRAMP_TYPES volume includes them.
+ */
+function sendra_centiiv_mark_pending_status(\PDO $db, string $id, string $txType, string $status): void
+{
+    if ($id === '' || $txType !== 'deposit_centiiv_direct_offramp') {
+        return;
+    }
+    if (!in_array($status, ['confirmed', 'failed', 'expired'], true)) {
+        return;
+    }
+    try {
+        $u = $db->prepare(
+            "UPDATE pending_transactions SET status = ? WHERE id = ? AND status IN ('pending', 'confirmed')"
+        );
+        $u->execute([$status, $id]);
+    } catch (\Throwable $e) {
+        error_log('[Sendra offramp cron] mark pending status failed: ' . $e->getMessage());
     }
 }
 
@@ -446,19 +493,16 @@ function sendra_centiiv_meta_is_poll_done(array $meta): bool
 }
 
 /**
- * Exact-₦ sells store target_receive_ngn > 0 and use the intermediary pool when enabled.
+ * Exact-₦ sells (target_receive_ngn / send-naira) use the intermediary pool when enabled.
+ * Direct USDC/USDT amount sells pay the user's bank on the Centiiv order — never the pool.
  *
  * @param array<string, mixed> $meta
  */
 function sendra_centiiv_meta_looks_intermediary(array $meta): bool
 {
-    if (($meta['sendra_intermediary_payout'] ?? '') === '1') {
-        return true;
-    }
     $sellCtx = is_array($meta['sell_ctx'] ?? null) ? $meta['sell_ctx'] : [];
-    $requested = \App\Services\SendraCentiivRampService::resolveIntermediaryRequestedNgnFromPendingMeta($meta, $sellCtx);
 
-    return $requested > 0 && \App\Services\SendraCentiivRampService::isIntermediaryNgnPayoutEnabled();
+    return \App\Services\SendraCentiivRampService::isExactNgnIntermediarySell($meta, $sellCtx);
 }
 
 /**

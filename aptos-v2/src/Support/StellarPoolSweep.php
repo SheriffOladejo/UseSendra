@@ -21,7 +21,7 @@ final class StellarPoolSweep
      */
     public function sweepToUser(array $user, string $amount, string $currency = 'USDC'): array
     {
-        $c = StellarAddress::fromUser($user);
+        $c = StellarAddress::activeFromUser($user);
         if ($c === null) {
             return ['success' => false, 'error' => 'missing_stellar_c'];
         }

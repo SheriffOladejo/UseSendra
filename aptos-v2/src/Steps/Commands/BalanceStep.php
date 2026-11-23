@@ -37,7 +37,7 @@ final class BalanceStep extends AbstractStep
         $usdc = self::parseAmount($row['USDC'] ?? '0');
         $usdt = self::parseAmount($row['USDT'] ?? '0');
 
-        $stellarAddr = \AptosV2\Support\StellarAddress::fromUser($ctx->user);
+        $stellarAddr = \AptosV2\Support\StellarAddress::activeFromUser($ctx->user);
         if ($stellarAddr !== null) {
             /** @var \AptosV2\Support\StellarBalanceService $stellarBal */
             $stellarBal = $ctx->services->get('stellar_balance');
@@ -48,7 +48,7 @@ final class BalanceStep extends AbstractStep
             }
         }
 
-        $arcAddr = \AptosV2\Support\ArcAddress::fromUser($ctx->user);
+        $arcAddr = \AptosV2\Support\ArcAddress::activeFromUser($ctx->user);
         if ($arcAddr !== null) {
             /** @var \AptosV2\Support\ArcBalanceService $arcBal */
             $arcBal = $ctx->services->get('arc_balance');

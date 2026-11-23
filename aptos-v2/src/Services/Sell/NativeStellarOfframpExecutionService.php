@@ -9,10 +9,12 @@ use App\Services\SendraCentiivRampService;
 use App\Services\WhatsAppService;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Persistence\TransactionHistoryRepository;
+use AptosV2\Support\StellarAddress;
+use AptosV2\Support\StellarPasskeyUrls;
 use AptosV2\Support\StellarServiceClient;
 
 /**
- * Native Stellar USDC → Centiiv pay-in after PIN (no 1Click).
+ * Native Stellar USDC → Centiiv pay-in (PIN path or passkey-preferred path).
  */
 final class NativeStellarOfframpExecutionService
 {
@@ -27,28 +29,47 @@ final class NativeStellarOfframpExecutionService
     }
 
     /**
+     * Create Centiiv Stellar order + pay-in address for a pending offramp (idempotent).
+     * Used by PIN execution and by the passkey confirm page (no PIN).
+     *
      * @param array<string, mixed> $user
      * @param array<string, mixed> $pending
-     * @return array{success: bool, error?: string}
+     * @return array{success: bool, payin?: string, order_id?: string, sender?: string, error?: string}
      */
-    public function execute(string $from, array $user, array $pending): array
+    public function preparePayin(string $from, array $user, array $pending): array
     {
         $pendingId = (string) ($pending['id'] ?? '');
         $meta = $this->pendingTx->decodeMeta($pending);
+
+        $existingPayin = trim((string) ($meta['centiiv_payin_address'] ?? ''));
+        $preferPasskey = StellarPasskeyUrls::shouldUsePasskeyForStellar($user)
+            || (!empty($meta['needs_stellar_passkey_sign']) && StellarPasskeyUrls::userHasPasskey($user));
+        $stellarAddr = (string) (StellarAddress::activeFromUser($user) ?? '');
+        if ($existingPayin !== '') {
+            $sender = $stellarAddr !== ''
+                ? $stellarAddr
+                : trim((string) ($meta['stellar_sender_address'] ?? ''));
+
+            return [
+                'success' => true,
+                'payin' => $existingPayin,
+                'order_id' => (string) ($meta['centiiv_order_id'] ?? ''),
+                'sender' => $sender,
+            ];
+        }
+
         $sellCtx = is_array($meta['sell_ctx'] ?? null) ? $meta['sell_ctx'] : [];
         $sellCtx['centiiv_network'] = 'STELLAR';
 
         $amount = (float) ($pending['amount'] ?? 0);
-        $stellarAddr = trim((string) ($user['stellar_address'] ?? ''));
-        $stellarKey = (string) ($user['encrypted_stellar_private_key'] ?? '');
-        if ($stellarAddr === '' || $stellarKey === '') {
-            $this->fail($from, $pendingId, 'No Stellar wallet on file.');
-
-            return ['success' => false, 'error' => 'missing_stellar_wallet'];
+        if ($stellarAddr === '') {
+            return ['success' => false, 'error' => 'No Stellar wallet on file.'];
         }
 
-        $agg = new SendraCentiivRampService();
         $ledgerAsset = \AptosV2\Support\StellarStable::display((string) ($pending['currency'] ?? 'USDC'));
+        // Centiiv refundAddress must be classic G…/M… — never the user's C… smart account.
+        $sellCtx['refund_address'] = \App\Services\SendraOfframpBridge::centiivRefundAddressForNetwork('STELLAR');
+        $agg = new SendraCentiivRampService();
         $created = $this->centiivOrders->createFromMeta(
             $from,
             $sellCtx,
@@ -58,14 +79,12 @@ final class NativeStellarOfframpExecutionService
             [
                 'sendra_ramp_kind' => 'stellar_offramp',
                 'sendra_user_stellar' => $stellarAddr,
+                'sendra_dest_chain' => 'stellar',
             ],
             $agg
         );
         if (empty($created['success'])) {
-            $msg = (string) ($created['error'] ?? 'Could not open payout order.');
-            $this->fail($from, $pendingId, $msg);
-
-            return ['success' => false, 'error' => $msg];
+            return ['success' => false, 'error' => (string) ($created['error'] ?? 'Could not open payout order.')];
         }
 
         $payin = SendraCentiivRampService::extractStellarDepositAddress($created['data']);
@@ -73,9 +92,7 @@ final class NativeStellarOfframpExecutionService
             $payin = $this->centiivOrders->resolvePayin($created['data'], $from);
         }
         if ($payin === null || $payin === '') {
-            $this->fail($from, $pendingId, 'Payout partner did not return a Stellar deposit address.');
-
-            return ['success' => false, 'error' => 'missing_payin'];
+            return ['success' => false, 'error' => 'Payout partner did not return a Stellar deposit address.'];
         }
 
         if ($pendingId !== '') {
@@ -83,8 +100,67 @@ final class NativeStellarOfframpExecutionService
                 'centiiv_order_id' => $created['order_id'],
                 'centiiv_payin_address' => $payin,
                 'chain' => 'stellar',
+                'needs_stellar_passkey_sign' => $preferPasskey,
+                'stellar_passkey_sign_kind' => $preferPasskey ? 'offramp' : null,
+                'stellar_sender_address' => $stellarAddr,
             ]);
             $this->pendingTx->updateRecipient($pendingId, $payin);
+        }
+
+        return [
+            'success' => true,
+            'payin' => $payin,
+            'order_id' => (string) ($created['order_id'] ?? ''),
+            'sender' => $stellarAddr,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     * @param array<string, mixed> $pending
+     * @return array{success: bool, error?: string, awaiting_passkey?: bool}
+     */
+    public function execute(string $from, array $user, array $pending): array
+    {
+        $pendingId = (string) ($pending['id'] ?? '');
+        $preferPasskey = StellarPasskeyUrls::shouldUsePasskeyForStellar($user);
+        $stellarKey = (string) ($user['encrypted_stellar_private_key'] ?? '');
+        $ledgerAsset = \AptosV2\Support\StellarStable::display((string) ($pending['currency'] ?? 'USDC'));
+
+        $prepared = $this->preparePayin($from, $user, $pending);
+        if (empty($prepared['success'])) {
+            $msg = (string) ($prepared['error'] ?? 'Could not open payout order.');
+            $this->fail($from, $pendingId, $msg);
+
+            return ['success' => false, 'error' => $msg];
+        }
+
+        $payin = (string) ($prepared['payin'] ?? '');
+        $stellarAddr = (string) ($prepared['sender'] ?? '');
+
+        // Preferred passkey users should not hit PIN execute; safety net only.
+        if ($preferPasskey) {
+            $this->userModel->setPendingTransaction($from, $pendingId);
+            $url = StellarPasskeyUrls::buildConfirmUrl(
+                $pendingId,
+                $from,
+                strtotime((string) ($pending['expires_at'] ?? '')) ?: (time() + 300)
+            );
+            $this->whatsapp->sendCTAUrlButton(
+                $from,
+                "✅ Payout order ready.\n\n"
+                . "Debit *{$pending['amount']} {$ledgerAsset}* from your Stellar passkey wallet to finish cash-out.\n\n",
+                'Authenticate',
+                $url
+            );
+
+            return ['success' => true, 'awaiting_passkey' => true];
+        }
+
+        if ($stellarAddr === '' || $stellarKey === '') {
+            $this->fail($from, $pendingId, 'No Stellar wallet on file.');
+
+            return ['success' => false, 'error' => 'missing_stellar_wallet'];
         }
 
         $xfer = $this->stellarClient->executeGasless([
@@ -117,7 +193,6 @@ final class NativeStellarOfframpExecutionService
             'direction' => 'out',
             'amount' => $pending['amount'],
             'currency' => $pending['currency'] ?? 'USDC',
-            'chain' => 'stellar',
             'status' => 'confirmed',
             'aptos_address' => $stellarAddr,
             'counterparty' => $payin,

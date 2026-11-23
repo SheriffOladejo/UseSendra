@@ -8,8 +8,8 @@ use App\Services\SendraOneClickService;
 use AptosV2\Core\AbstractStep;
 use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
+use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Steps\Commands\CommandSupport;
-use PDO;
 
 /**
  * Handles amount input for Solana cross-chain deposit, generates 1Click temporary deposit address,
@@ -93,30 +93,34 @@ final class SolanaAmountStep extends AbstractStep
 
         $estOutFormatted = $parsed['amount_out_formatted'] ?? (string) $amount;
         $correlationId = $parsed['correlation_id'] ?? '';
+        $phoneId = $ctx->whatsapp()->getPhoneNumberId();
 
-        // Save pending transaction
         $meta = [
+            'kind' => 'oneclick_solana_deposit',
+            'network' => 'Solana',
             'deposit_address' => $depositAddress,
             'correlation_id' => $correlationId,
+            'oneclick_correlation_id' => $correlationId,
             'origin_asset' => $asset,
             'target_asset' => $asset,
             'planned_amount' => $amount,
             'aptos_v2' => true,
-            'origin_whatsapp_phone_id' => $ctx->phoneId,
+            'origin_whatsapp_phone_id' => $phoneId,
         ];
 
         try {
-            $stmt = $ctx->db->prepare("
-                INSERT INTO pending_transactions 
-                (user_id, tx_type, amount, currency, status, created_at, human_description)
-                VALUES (?, 'deposit_1click_solana', ?, ?, 'pending', NOW(), ?)
-            ");
-            $stmt->execute([
-                $ctx->user['Id'] ?? $ctx->user['id'],
-                $amount,
-                $asset,
-                json_encode($meta),
+            /** @var PendingTransactionRepository $pendingTx */
+            $pendingTx = $ctx->services->get('pending_tx');
+            $pendingId = $pendingTx->create([
+                'user_phone' => $ctx->from,
+                'tx_type' => 'deposit_1click_solana',
+                'amount' => (string) $amount,
+                'currency' => $asset,
+                'recipient_address' => substr((string) $depositAddress, 0, 70),
+                'human_description' => json_encode($meta, JSON_UNESCAPED_UNICODE),
+                'expires_at' => date('Y-m-d H:i:s', time() + 50 * 60),
             ]);
+            error_log("SolanaAmountStep: pending created id={$pendingId} phone={$ctx->from}");
         } catch (\Throwable $e) {
             error_log('Failed to save deposit_1click_solana pending row: ' . $e->getMessage());
         }
@@ -125,7 +129,6 @@ final class SolanaAmountStep extends AbstractStep
             ? substr($refundAddress, 0, 6) . '...' . substr($refundAddress, -4)
             : $refundAddress;
 
-        // Summary message
         $summaryText =
             "📥 *Deposit {$asset} on Solana*\n\n" .
             "Send *{$amount} {$asset}* on Solana to the temporary deposit address below.\n\n" .
@@ -134,11 +137,8 @@ final class SolanaAmountStep extends AbstractStep
             "🛡️ *Refund Fallback:* `{$shortRefund}`";
 
         $this->reply($ctx, $summaryText);
+        $this->reply($ctx, (string) $depositAddress);
 
-        // Standalone Address Message for 1-Tap Copy
-        $this->reply($ctx, $depositAddress);
-
-        // Instructions message
         $instructionsText =
             "⚠️ *Important:* Send only *{$asset}* on *Solana*, and send the *exact amount* (*{$amount} {$asset}*) to the address above.\n" .
             "A different token or amount may not credit.\n\n" .

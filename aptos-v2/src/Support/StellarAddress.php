@@ -44,4 +44,33 @@ final class StellarAddress
 
         return $addr !== '' && self::isValid($addr) ? $addr : null;
     }
+
+    /**
+     * OpenZeppelin Smart Account (passkey) C-address, if registered.
+     *
+     * @param array<string, mixed> $user
+     */
+    public static function passkeyFromUser(array $user): ?string
+    {
+        $addr = self::normalize((string) ($user['stellar_passkey_address'] ?? ''));
+
+        return $addr !== '' && self::isContract($addr) ? $addr : null;
+    }
+
+    /**
+     * Active Stellar spend address based on preferred_stellar_wallet.
+     * Custodial keys are preserved even when passkey is preferred.
+     * Inbound still uses shared G + memo; sweep targets this address.
+     *
+     * @param array<string, mixed> $user
+     */
+    public static function activeFromUser(array $user): ?string
+    {
+        $preferred = strtolower(trim((string) ($user['preferred_stellar_wallet'] ?? 'custodial')));
+        if ($preferred === 'passkey') {
+            return self::passkeyFromUser($user) ?? self::fromUser($user);
+        }
+
+        return self::fromUser($user) ?? self::passkeyFromUser($user);
+    }
 }

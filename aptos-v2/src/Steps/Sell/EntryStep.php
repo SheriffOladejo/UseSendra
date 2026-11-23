@@ -38,8 +38,13 @@ final class EntryStep extends AbstractStep
             };
             $exampleMsg = match ($fiat) {
                 'KES' => '• Reply format: *0758901726 Mpesa*',
-                'XOF' => '• XOF payout: *send 5000 xof to 22890123456*',
-                default => '• Naira payout: *send 1000 naira to 0123456789 GTBank*',
+                'XOF' => "• XOF MoMo: *send 2000 xof to 22890123456*\n• Or from wallet: *send 5 usdc to 22890123456*",
+                default => "• Naira payout: *send 1000 naira to 0123456789 GTBank*\n"
+                    . "• Ghana MoMo: *send 50 ghs to 233241234567*\n"
+                    . "• Ghana bank: *send 50 ghs to 1234567890 Absa*\n"
+                    . "• Kenya MoMo: *send 1000 kes to 254712345678*\n"
+                    . "• Kenya bank: *send 1000 kes to 1234567890 Equity*\n"
+                    . "• South Africa: *send 500 zar to 1234567890 Absa*",
             };
 
             $this->reply(

@@ -8,7 +8,9 @@ use AptosV2\Core\AbstractStep;
 use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
 use AptosV2\Steps\Commands\CommandSupport;
+use AptosV2\Support\PasskeyPreference;
 use AptosV2\Support\StellarAddress;
+use AptosV2\Support\StellarReceive;
 use AptosV2\Support\WalletChoice;
 
 /**
@@ -95,6 +97,10 @@ final class NetworkStep extends AbstractStep
 
     private function showAptosAddress(StepContext $ctx): StepResult
     {
+        if (PasskeyPreference::promptSetupIfNeeded($ctx, PasskeyPreference::CHAIN_APTOS)) {
+            return StepResult::complete(['action' => 'deposit_aptos_passkey_setup']);
+        }
+
         $wallet = $this->walletAddress($ctx);
         if ($wallet === null) {
             $this->reply($ctx, "❌ No wallet found. Type *hi* to create one.");
@@ -120,30 +126,50 @@ final class NetworkStep extends AbstractStep
 
     private function showStellarAddress(StepContext $ctx): StepResult
     {
+        if (PasskeyPreference::promptSetupIfNeeded($ctx, PasskeyPreference::CHAIN_STELLAR)) {
+            return StepResult::complete(['action' => 'deposit_stellar_passkey_setup']);
+        }
+
         $wallet = StellarAddress::fromUser($ctx->user);
-        if ($wallet === null) {
+        $passkey = StellarAddress::passkeyFromUser($ctx->user);
+        if ($wallet === null && $passkey === null) {
             return WalletChoice::missingStellar($ctx);
         }
 
-        $memo = \AptosV2\Support\StellarReceive::memoFromUser($ctx->user);
+        $memo = StellarReceive::memoFromUser($ctx->user);
         if ($memo === null) {
-            /** @var \AptosV2\Support\StellarWalletService $svc */
-            $svc = $ctx->services->get('stellar_wallet');
-            $out = $svc->provision($ctx->from, $ctx->user);
-            $memo = isset($out['stellar_deposit_memo']) ? (string) $out['stellar_deposit_memo'] : null;
+            if ($wallet !== null) {
+                /** @var \AptosV2\Support\StellarWalletService $svc */
+                $svc = $ctx->services->get('stellar_wallet');
+                $out = $svc->provision($ctx->from, $ctx->user);
+                $memo = isset($out['stellar_deposit_memo']) ? (string) $out['stellar_deposit_memo'] : null;
+            } else {
+                /** @var \App\Models\User $users */
+                $users = $ctx->services->get('user_model');
+                $memo = StellarReceive::assignMemo($users, $ctx->from, $ctx->user);
+            }
         }
 
         $this->reply($ctx, '💳 *Your Stellar deposit*');
         usleep(250000);
-        \AptosV2\Support\StellarReceive::sendCopyableDeposit($ctx->whatsapp(), $ctx->from, $memo);
+        StellarReceive::sendCopyableDeposit(
+            $ctx->whatsapp(),
+            $ctx->from,
+            $memo,
+            StellarAddress::activeFromUser($ctx->user) ?? $passkey ?? $wallet
+        );
 
         return StepResult::complete(['action' => 'deposit_receive_stellar']);
     }
 
     private function showArcAddress(StepContext $ctx): StepResult
     {
-        $wallet = \AptosV2\Support\ArcAddress::fromUser($ctx->user);
-        if ($wallet === null) {
+        if (PasskeyPreference::promptSetupIfNeeded($ctx, PasskeyPreference::CHAIN_ARC)) {
+            return StepResult::complete(['action' => 'deposit_arc_passkey_setup']);
+        }
+
+        $wallet = \AptosV2\Support\ArcAddress::activeFromUser($ctx->user);
+        if ($wallet === null && \AptosV2\Support\ArcAddress::passkeyFromUser($ctx->user) === null) {
             /** @var \AptosV2\Support\ArcWalletService $svc */
             $svc = $ctx->services->get('arc_wallet');
             $out = $svc->provision($ctx->from, $ctx->user);
@@ -151,6 +177,9 @@ final class NetworkStep extends AbstractStep
             if ($wallet === '' || empty($out['success'])) {
                 return WalletChoice::missingArc($ctx);
             }
+        }
+        if ($wallet === null || $wallet === '') {
+            return WalletChoice::missingArc($ctx);
         }
 
         $this->reply($ctx, '💳 *Your Arc Deposit Address*');

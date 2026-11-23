@@ -18,6 +18,9 @@ final class SendraCentiivPayoutReceiptFactory
     /** Daya crypto sell off-ramp sender when Daya payload omits provider/sender. */
     private const DAYA_OFFRAMP_SENDER_NAME = 'UseSendra LTD/Daya';
 
+    /** XOF MoMo payout sender when partner payload omits provider/sender. */
+    private const BOUNDLESSPAY_OFFRAMP_SENDER_NAME = 'UseSendra LTD';
+
     /** Centiiv dashboard transaction fee — 0.5% of crypto received at Centiiv. */
     private const DEFAULT_CENTIIV_FEE_BPS = 50;
     /**
@@ -42,7 +45,7 @@ final class SendraCentiivPayoutReceiptFactory
         return $cached;
     }
 
-    public static function formatReceiptNow(string $pattern = 'M j, Y g:i A'): string
+    public static function formatReceiptNow(string $pattern = 'j M Y, g:i A T'): string
     {
         return (new \DateTimeImmutable('now', self::receiptDisplayTimezone()))->format($pattern);
     }
@@ -125,7 +128,14 @@ final class SendraCentiivPayoutReceiptFactory
 
     public static function centiivTransactionFeeBps(): int
     {
-        $bps = (int) ($_ENV['SENDRA_CENTIIV_TRANSACTION_FEE_BPS'] ?? getenv('SENDRA_CENTIIV_TRANSACTION_FEE_BPS') ?: self::DEFAULT_CENTIIV_FEE_BPS);
+        $raw = $_ENV['SENDRA_CENTIIV_TRANSACTION_FEE_BPS'] ?? getenv('SENDRA_CENTIIV_TRANSACTION_FEE_BPS');
+        if ($raw === false || $raw === null || (is_string($raw) && trim($raw) === '')) {
+            $bps = self::DEFAULT_CENTIIV_FEE_BPS;
+        } elseif (!is_numeric($raw)) {
+            $bps = self::DEFAULT_CENTIIV_FEE_BPS;
+        } else {
+            $bps = (int) $raw;
+        }
 
         return max(0, min(1000, $bps));
     }
@@ -320,15 +330,18 @@ final class SendraCentiivPayoutReceiptFactory
     {
         $currency = strtoupper(trim($currency));
         $symbol   = self::fiatCurrencySymbol($currency);
-        $decimals = in_array($currency, ['XOF', 'XAF', 'UGX', 'RWF', 'TZS', 'ETB'], true) ? 0 : 2;
-        $decimals = abs($amount - round($amount)) < 0.005 ? 0 : $decimals;
+        $noDecimals = in_array($currency, ['XOF', 'XAF', 'UGX', 'RWF', 'TZS', 'ETB'], true);
+        $decimals = $noDecimals ? 0 : 2;
         $formatted = number_format($amount, $decimals, '.', ',');
-        // CFA and multi-char codes go as suffix for readability; single-char symbols are prefix.
-        if (strlen($symbol) > 1 && !in_array($symbol[0], ['₦', '₵', 'E', 'R', 'M', 'T', 'B', 'U'], true)) {
+        // Letter codes (CFA, KSh, …) as suffix; currency glyphs (₦, GH₵, …) as prefix.
+        $symbolLen = function_exists('mb_strlen') ? mb_strlen($symbol) : strlen($symbol);
+        $first = function_exists('mb_substr') ? mb_substr($symbol, 0, 1) : substr($symbol, 0, 1);
+        $isLetterCode = $symbolLen > 1 && preg_match('/^[A-Za-z]/u', $first) === 1;
+        if ($isLetterCode) {
             return $formatted . ' ' . $symbol;
         }
 
-        return $symbol . ' ' . $formatted;
+        return $symbol . $formatted;
     }
 
     /**
@@ -660,9 +673,586 @@ final class SendraCentiivPayoutReceiptFactory
         ];
     }
 
+    /**
+     * Receipt model for BoundlessPay XOF MoMo payouts (not Centiiv).
+     * Fiat on the receipt must stay XOF — never rewrite as NGN.
+     *
+     * @param array<string, mixed> $transfer BoundlessPay transfer object (data.object)
+     * @param array<string, mixed> $pendingMeta pending_transactions.human_description
+     * @param array<string, mixed>|null $pendingRow optional pending_transactions row
+     * @return array<string, mixed>
+     */
+    public static function buildFromBoundlessTransfer(array $transfer, array $pendingMeta, ?array $pendingRow = null): array
+    {
+        $sellCtx = isset($pendingMeta['sell_ctx']) && is_array($pendingMeta['sell_ctx'])
+            ? $pendingMeta['sell_ctx']
+            : [];
+
+        $fiatCurrency = strtoupper((string) (
+            $transfer['destination_currency']
+            ?? $pendingMeta['boundlesspay_destination_currency']
+            ?? $sellCtx['fiat']
+            ?? $pendingMeta['fiat']
+            ?? 'XOF'
+        ));
+        if ($fiatCurrency === '') {
+            $fiatCurrency = 'XOF';
+        }
+
+        $xofAmt = null;
+        foreach ([
+            $transfer['destination_amount'] ?? null,
+            $pendingMeta['boundlesspay_xof_amount'] ?? null,
+            $sellCtx['boundlesspay_xof_amount'] ?? null,
+            $pendingMeta['target_receive_ngn'] ?? null, // historical: XOF target misnamed
+        ] as $cand) {
+            if ($cand !== null && $cand !== '' && is_numeric($cand) && (float) $cand > 0) {
+                $xofAmt = (float) $cand;
+                break;
+            }
+        }
+
+        $ngnLeg = null;
+        foreach ([
+            $transfer['amount'] ?? null,
+            $pendingMeta['boundlesspay_ngn_amount'] ?? null,
+            $sellCtx['boundlesspay_ngn_amount'] ?? null,
+            $sellCtx['centiiv_ngn_leg'] ?? null,
+        ] as $cand) {
+            if ($cand !== null && $cand !== '' && is_numeric($cand) && (float) $cand > 0) {
+                $ngnLeg = (float) $cand;
+                break;
+            }
+        }
+
+        $fundingRail = strtolower((string) ($pendingMeta['funding_rail'] ?? $sellCtx['funding_rail'] ?? ''));
+        $display = self::resolveUsdcDisplayForNgnCorridor(
+            array_merge($sellCtx, $pendingMeta),
+            $pendingRow,
+            $ngnLeg,
+            $xofAmt,
+            $fiatCurrency,
+            $fundingRail === 'boundlesspay_va' || strtoupper((string) ($pendingRow['currency'] ?? '')) === 'NGN'
+        );
+        $asset = $display['asset'];
+        $crypto = $display['amount'];
+        $conversionRate = $display['conversion_rate'];
+
+        $feeFields = self::resolveReceiptTransactionFee([
+            'centiiv_crypto_received' => $fundingRail === 'boundlesspay_va' ? null : $crypto,
+            'centiiv_crypto_asset' => $asset,
+        ], [], $crypto !== null && $crypto > 0 && $ngnLeg !== null && $ngnLeg > 0 && $asset !== 'NGN'
+            ? ($ngnLeg / $crypto) : null);
+        if (($feeFields['transaction_fee_ngn'] ?? null) !== null
+            && is_numeric($feeFields['transaction_fee_ngn'])
+            && (float) $feeFields['transaction_fee_ngn'] > 0
+            && strtoupper($fiatCurrency) !== 'NGN'
+        ) {
+            $feeFields['transaction_fee_ngn'] = self::convertNgnFeeToLocalFiat(
+                (float) $feeFields['transaction_fee_ngn'],
+                $ngnLeg,
+                $xofAmt
+            );
+        }
+
+        $acct = (string) (
+            $transfer['account_number']
+            ?? $pendingMeta['account_number']
+            ?? $sellCtx['account_number']
+            ?? '—'
+        );
+        $name = (string) (
+            $transfer['recipient_name']
+            ?? $pendingMeta['account_name']
+            ?? $sellCtx['account_name']
+            ?? '—'
+        );
+        $bank = (string) (
+            $transfer['bank_name']
+            ?? $pendingMeta['bank_name']
+            ?? $sellCtx['bank_name']
+            ?? $pendingMeta['bank_code']
+            ?? $sellCtx['bank_code']
+            ?? 'Mobile Money'
+        );
+        $country = strtoupper((string) (
+            $transfer['destination_country']
+            ?? $pendingMeta['xof_country']
+            ?? $sellCtx['xof_country']
+            ?? ''
+        ));
+        if ($country !== '' && stripos($bank, $country) === false && strcasecmp($bank, 'Mobile Money') === 0) {
+            $bank = 'Mobile Money (' . $country . ')';
+        }
+
+        $ref = (string) (
+            $transfer['reference']
+            ?? $pendingMeta['boundlesspay_reference']
+            ?? $transfer['id']
+            ?? '—'
+        );
+        $txId = (string) ($transfer['id'] ?? $ref);
+        $completedRaw = (string) ($transfer['updated_at'] ?? $transfer['created_at'] ?? '');
+
+        return [
+            'recipient' => $name,
+            'bank_line' => trim($bank . ' · ' . $acct),
+            'bank_name' => $bank !== '' ? $bank : '—',
+            'account_name' => $name !== '' ? $name : '—',
+            'account_number' => $acct !== '' ? $acct : '—',
+            'sender_name' => self::resolveReceiptSenderLabel(false, $transfer, $pendingMeta, [], 'boundlesspay'),
+            'withdraw_asset' => $asset,
+            'withdraw_amount' => $crypto,
+            'conversion_rate' => $conversionRate,
+            'fiat_currency' => $fiatCurrency,
+            'fiat_symbol' => self::fiatCurrencySymbol($fiatCurrency),
+            'amount_ngn' => $xofAmt,
+            'transaction_fee_ngn' => $feeFields['transaction_fee_ngn'],
+            'transaction_fee_crypto' => $feeFields['transaction_fee_crypto'],
+            'transaction_fee_asset' => $feeFields['transaction_fee_asset'],
+            'centiiv_crypto_received' => $crypto,
+            'transaction_id' => $txId,
+            'display_reference' => $ref,
+            'bank_remark' => $ref,
+            'completed_at' => $completedRaw !== ''
+                ? self::formatIsoInReceiptTz($completedRaw, 'M j, Y g:i A')
+                : self::formatReceiptNow('M j, Y g:i A'),
+            'status_label' => 'Successful',
+            'payout_partner' => 'Sendra',
+            'bridge_note' => null,
+            'session_id' => '',
+            'timeline' => [
+                ['label' => 'Payment successful', 'time' => self::formatTimelineShort($completedRaw !== '' ? $completedRaw : null)],
+                ['label' => 'Processing by MoMo', 'time' => self::formatTimelineShort($completedRaw !== '' ? $completedRaw : null)],
+                ['label' => 'Received by MoMo', 'time' => self::formatTimelineShort($completedRaw !== '' ? $completedRaw : null)],
+            ],
+            'payment_method' => 'Wallet',
+            'payout_rail' => 'boundlesspay',
+        ];
+    }
+
+    /**
+     * Kora MoMo receipt (GHS/KES/…) after convert + disburse.
+     *
+     * @param array<string, mixed> $koraResult convertAndDisburseFromMeta success payload
+     * @param array<string, mixed> $pendingMeta
+     * @param array<string, mixed>|null $pendingRow
+     * @return array<string, mixed>
+     */
+    public static function buildFromKoraDisburse(array $koraResult, array $pendingMeta, ?array $pendingRow = null): array
+    {
+        $sellCtx = isset($pendingMeta['sell_ctx']) && is_array($pendingMeta['sell_ctx'])
+            ? $pendingMeta['sell_ctx']
+            : [];
+
+        $fiatCurrency = strtoupper((string) (
+            $pendingMeta['kora_dest_currency']
+            ?? $sellCtx['kora_dest_currency']
+            ?? $pendingMeta['fiat']
+            ?? $sellCtx['fiat']
+            ?? 'GHS'
+        ));
+        if ($fiatCurrency === '' || $fiatCurrency === 'NGN') {
+            $fiatCurrency = 'GHS';
+        }
+
+        $destAmt = null;
+        foreach ([
+            $koraResult['dest_amount'] ?? null,
+            $pendingMeta['kora_dest_amount'] ?? null,
+            $sellCtx['kora_dest_amount'] ?? null,
+            $pendingMeta['target_receive_ngn'] ?? null,
+        ] as $cand) {
+            if ($cand !== null && $cand !== '' && is_numeric($cand) && (float) $cand > 0) {
+                $destAmt = (float) $cand;
+                break;
+            }
+        }
+
+        $ngnLeg = null;
+        foreach ([
+            $koraResult['ngn_amount'] ?? null,
+            $pendingMeta['kora_ngn_amount'] ?? null,
+            $sellCtx['kora_ngn_amount'] ?? null,
+            $pendingMeta['centiiv_va_pay_ngn'] ?? null,
+            $sellCtx['centiiv_va_pay_ngn'] ?? null,
+        ] as $cand) {
+            if ($cand !== null && $cand !== '' && is_numeric($cand) && (float) $cand > 0) {
+                $ngnLeg = (float) $cand;
+                break;
+            }
+        }
+
+        $fundingRail = strtolower((string) ($pendingMeta['funding_rail'] ?? $sellCtx['funding_rail'] ?? ''));
+        $display = self::resolveUsdcDisplayForNgnCorridor(
+            array_merge($sellCtx, $pendingMeta),
+            $pendingRow,
+            $ngnLeg,
+            $destAmt,
+            $fiatCurrency,
+            $fundingRail === 'centiiv_va'
+        );
+        $asset = $display['asset'];
+        $crypto = $display['amount'];
+        $conversionRate = $display['conversion_rate'];
+
+        $feeFields = self::resolveReceiptTransactionFee([
+            'centiiv_crypto_received' => $fundingRail === 'centiiv_va' ? null : $crypto,
+            'centiiv_crypto_asset' => $asset,
+            'kora_deposit_fee_ngn' => $pendingMeta['kora_deposit_fee_ngn'] ?? $sellCtx['kora_deposit_fee_ngn'] ?? null,
+            'kora_sendra_fee_ngn' => $pendingMeta['kora_sendra_fee_ngn'] ?? $sellCtx['kora_sendra_fee_ngn'] ?? null,
+        ], [], $crypto !== null && $crypto > 0 && $ngnLeg !== null && $ngnLeg > 0 && $asset !== 'NGN'
+            ? ($ngnLeg / $crypto) : null);
+
+        $feeNgnTotal = null;
+        foreach ([
+            $pendingMeta['kora_deposit_fee_ngn'] ?? null,
+            $sellCtx['kora_deposit_fee_ngn'] ?? null,
+            $pendingMeta['kora_sendra_fee_ngn'] ?? null,
+            $sellCtx['kora_sendra_fee_ngn'] ?? null,
+            $pendingMeta['kora_centiiv_disburse_fee_ngn'] ?? null,
+            $sellCtx['kora_centiiv_disburse_fee_ngn'] ?? null,
+        ] as $cand) {
+            if ($cand !== null && is_numeric($cand) && (float) $cand > 0) {
+                $feeNgnTotal = ($feeNgnTotal ?? 0.0) + (float) $cand;
+            }
+        }
+        if ($feeNgnTotal !== null && $feeNgnTotal > 0) {
+            // transaction_fee_ngn is displayed in receipt fiat (GHS/KES/…), not always NGN.
+            $feeFields['transaction_fee_ngn'] = self::convertNgnFeeToLocalFiat(
+                $feeNgnTotal,
+                $ngnLeg,
+                $destAmt
+            );
+        } elseif (($feeFields['transaction_fee_ngn'] ?? null) !== null
+            && is_numeric($feeFields['transaction_fee_ngn'])
+            && (float) $feeFields['transaction_fee_ngn'] > 0
+            && strtoupper($fiatCurrency) !== 'NGN'
+        ) {
+            $feeFields['transaction_fee_ngn'] = self::convertNgnFeeToLocalFiat(
+                (float) $feeFields['transaction_fee_ngn'],
+                $ngnLeg,
+                $destAmt
+            );
+        }
+
+        $acct = (string) (
+            $pendingMeta['account_number']
+            ?? $sellCtx['account_number']
+            ?? $pendingMeta['preset_account']
+            ?? '—'
+        );
+        $name = (string) (
+            $pendingMeta['account_name']
+            ?? $sellCtx['account_name']
+            ?? '—'
+        );
+        $bank = (string) (
+            $pendingMeta['bank_name']
+            ?? $sellCtx['bank_name']
+            ?? $pendingMeta['preset_bank_guess']
+            ?? $sellCtx['preset_bank_guess']
+            ?? $pendingMeta['kora_operator_slug']
+            ?? $sellCtx['kora_operator_slug']
+            ?? 'Mobile Money'
+        );
+        $country = strtoupper((string) (
+            $pendingMeta['dest_country']
+            ?? $sellCtx['dest_country']
+            ?? $pendingMeta['xof_country']
+            ?? $sellCtx['xof_country']
+            ?? ''
+        ));
+        if ($country !== '' && stripos($bank, $country) === false
+            && (strcasecmp($bank, 'Mobile Money') === 0 || str_contains(strtolower($bank), '-ke') || str_contains(strtolower($bank), '-gh'))
+        ) {
+            $bank = trim($bank . ' (' . $country . ')');
+        }
+
+        $ref = (string) (
+            $koraResult['transfer_reference']
+            ?? $pendingMeta['kora_disburse_reference']
+            ?? '—'
+        );
+        $disb = is_array($koraResult['disburse'] ?? null) ? $koraResult['disburse'] : [];
+        $txId = (string) ($disb['reference'] ?? $disb['id'] ?? $ref);
+
+        return [
+            'recipient' => $name,
+            'bank_line' => trim($bank . ' · ' . $acct),
+            'bank_name' => $bank !== '' ? $bank : '—',
+            'account_name' => $name !== '' ? $name : '—',
+            'account_number' => $acct !== '' ? $acct : '—',
+            'sender_name' => self::resolveReceiptSenderLabel(false, $disb, $pendingMeta, [], 'kora'),
+            'withdraw_asset' => $asset,
+            'withdraw_amount' => $crypto,
+            'conversion_rate' => $conversionRate,
+            'fiat_currency' => $fiatCurrency,
+            'fiat_symbol' => self::fiatCurrencySymbol($fiatCurrency),
+            'amount_ngn' => $destAmt,
+            'transaction_fee_ngn' => $feeFields['transaction_fee_ngn'],
+            'transaction_fee_crypto' => $feeFields['transaction_fee_crypto'],
+            'transaction_fee_asset' => $feeFields['transaction_fee_asset'],
+            'centiiv_crypto_received' => $crypto,
+            'transaction_id' => $txId,
+            'display_reference' => $ref,
+            'bank_remark' => $ref,
+            'completed_at' => self::formatReceiptNow('M j, Y g:i A'),
+            'status_label' => 'Successful',
+            'payout_partner' => 'Sendra',
+            'bridge_note' => null,
+            'session_id' => '',
+            'timeline' => [
+                ['label' => 'Payment successful', 'time' => self::formatTimelineShort(null)],
+                ['label' => 'Processing by MoMo', 'time' => self::formatTimelineShort(null)],
+                ['label' => 'Sent to MoMo', 'time' => self::formatTimelineShort(null)],
+            ],
+            'payment_method' => $fundingRail === 'centiiv_va' ? 'Bank transfer' : 'Wallet',
+            'payout_rail' => 'kora',
+        ];
+    }
+
     private static function formatTimelineShort(?string $iso): string
     {
         return self::formatIsoInReceiptTz($iso, 'm-d g:i:s A');
+    }
+
+    /**
+     * MoMo / cross-border receipts: show a synthetic USDC "From" + local/USDC rate for convenience,
+     * even when the corridor is a direct NGN→local FX (Centiiv VA / BoundlessPay VA).
+     *
+     * @param array<string, mixed> $meta
+     * @param array<string, mixed>|null $pendingRow
+     * @return array{amount: ?float, asset: string, conversion_rate: string}
+     */
+    private static function resolveUsdcDisplayForNgnCorridor(
+        array $meta,
+        ?array $pendingRow,
+        ?float $ngnLeg,
+        ?float $destAmt,
+        string $fiatCurrency,
+        bool $preferSyntheticUsdc
+    ): array {
+        $fiatCurrency = strtoupper(trim($fiatCurrency)) ?: 'GHS';
+
+        $ledgerAsset = strtoupper(trim((string) (
+            $meta['sendra_ledger_asset']
+            ?? $meta['asset']
+            ?? ($pendingRow['currency'] ?? null)
+            ?? ''
+        )));
+        $ledgerAmt = null;
+        foreach ([
+            $meta['sendra_ledger_amount'] ?? null,
+            $meta['crypto_amount'] ?? null,
+            ($ledgerAsset !== '' && $ledgerAsset !== 'NGN') ? ($pendingRow['amount'] ?? null) : null,
+        ] as $cand) {
+            if ($cand !== null && $cand !== '' && is_numeric($cand) && (float) $cand > 0) {
+                $ledgerAmt = (float) $cand;
+                break;
+            }
+        }
+
+        $onrampUsdc = null;
+        foreach ([
+            $meta['centiiv_crypto_received'] ?? null,
+            $meta['centiiv_usdc_amount'] ?? null,
+            $meta['centiiv_usdc'] ?? null,
+        ] as $cand) {
+            if ($cand !== null && $cand !== '' && is_numeric($cand) && (float) $cand > 0) {
+                $onrampUsdc = (float) $cand;
+                break;
+            }
+        }
+
+        $asset = 'USDC';
+        $amount = null;
+
+        // Real wallet debit (USDC/USDT) wins when present.
+        if (!$preferSyntheticUsdc && $ledgerAmt !== null && $ledgerAmt > 0
+            && $ledgerAsset !== '' && $ledgerAsset !== 'NGN'
+        ) {
+            $asset = $ledgerAsset;
+            $amount = $ledgerAmt;
+        } elseif ($onrampUsdc !== null && $onrampUsdc > 0) {
+            // Scale Centiiv on-ramp USDC (usually vs user_pay NGN) down to the NGN leg shown as From.
+            $payNgn = null;
+            foreach ([
+                $meta['centiiv_va_pay_ngn'] ?? null,
+                $meta['pay_ngn'] ?? null,
+                $meta['user_pay_ngn'] ?? null,
+                $meta['boundlesspay_user_pay_ngn'] ?? null,
+            ] as $cand) {
+                if ($cand !== null && is_numeric($cand) && (float) $cand > 0) {
+                    $payNgn = (float) $cand;
+                    break;
+                }
+            }
+            if ($ngnLeg !== null && $ngnLeg > 0 && $payNgn !== null && $payNgn > 0
+                && abs($payNgn - $ngnLeg) > 0.5
+            ) {
+                $amount = round($onrampUsdc * ($ngnLeg / $payNgn), 6);
+            } else {
+                $amount = $onrampUsdc;
+            }
+            $onrampAsset = strtoupper(trim((string) ($meta['centiiv_crypto_asset'] ?? 'USDC')));
+            $asset = $onrampAsset !== '' && $onrampAsset !== 'NGN' ? $onrampAsset : 'USDC';
+        } elseif ($ledgerAmt !== null && $ledgerAmt > 0 && $ledgerAsset !== '' && $ledgerAsset !== 'NGN') {
+            $asset = $ledgerAsset;
+            $amount = $ledgerAmt;
+        } elseif ($ngnLeg !== null && $ngnLeg > 0) {
+            $ngnPerUsdc = self::resolveNgnPerUsdcForReceiptDisplay($meta);
+            if ($ngnPerUsdc !== null && $ngnPerUsdc > 0) {
+                $amount = round($ngnLeg / $ngnPerUsdc, 6);
+                $asset = 'USDC';
+            }
+        }
+
+        $conversionRate = '—';
+        if ($amount !== null && $amount > 0 && $destAmt !== null && $destAmt > 0) {
+            $decimals = in_array($fiatCurrency, ['XOF', 'XAF', 'UGX', 'RWF', 'TZS', 'ETB'], true) ? 0 : 2;
+            $conversionRate = number_format($destAmt / $amount, $decimals, '.', ',')
+                . ' ' . $fiatCurrency . '/' . $asset;
+        } elseif ($ngnLeg !== null && $ngnLeg > 0 && $destAmt !== null && $destAmt > 0) {
+            // Last resort if USDC equiv could not be derived.
+            $conversionRate = '1 NGN = ' . rtrim(rtrim(number_format($destAmt / $ngnLeg, 6, '.', ''), '0'), '.')
+                . ' ' . $fiatCurrency;
+            if ($amount === null) {
+                $asset = 'NGN';
+                $amount = $ngnLeg;
+            }
+        }
+
+        return [
+            'amount' => $amount,
+            'asset' => $asset,
+            'conversion_rate' => $conversionRate,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $meta
+     */
+    private static function resolveNgnPerUsdcForReceiptDisplay(array $meta): ?float
+    {
+        foreach ([
+            $meta['centiiv_order_rate'] ?? null,
+            $meta['ngn_per_usdc'] ?? null,
+            $meta['usdc_ngn_rate'] ?? null,
+        ] as $cand) {
+            if ($cand === null || !is_numeric($cand) || (float) $cand <= 0) {
+                continue;
+            }
+            $raw = (float) $cand;
+            // On-ramp rates are often USDC-per-NGN (< 1); off-ramp board is NGN-per-USDC (~1000+).
+            return $raw < 1.0 ? (1.0 / $raw) : $raw;
+        }
+
+        $orderId = trim((string) ($meta['centiiv_order_id'] ?? ''));
+        if ($orderId !== '') {
+            try {
+                $agg = new SendraCentiivRampService();
+                if ($agg->isConfigured()) {
+                    $res = $agg->getRequest($orderId);
+                    if (!empty($res['success']) && is_array($res['data'])) {
+                        $orderData = $res['data']['data'] ?? $res['data'];
+                        if (is_array($orderData)) {
+                            $crypto = SendraCentiivRampService::extractOnrampCryptoAtCentiiv($orderData);
+                            $ngnAmt = null;
+                            foreach ([
+                                $orderData['amount'] ?? null,
+                                $meta['centiiv_va_pay_ngn'] ?? null,
+                                $meta['pay_ngn'] ?? null,
+                            ] as $cand) {
+                                if ($cand !== null && is_numeric($cand) && (float) $cand > 0) {
+                                    $ngnAmt = (float) $cand;
+                                    break;
+                                }
+                            }
+                            if ($crypto !== null && ($crypto['amount'] ?? 0) > 0 && $ngnAmt !== null && $ngnAmt > 0) {
+                                return $ngnAmt / (float) $crypto['amount'];
+                            }
+                            $rate = SendraCentiivRampService::ngnPerCryptoFromCentiivQuoteData(
+                                $orderData,
+                                $ngnAmt,
+                                isset($crypto['amount']) ? (float) $crypto['amount'] : null
+                            );
+                            if ($rate !== null && $rate > 0) {
+                                return $rate;
+                            }
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Fall through to wallet rates / env.
+            }
+        }
+
+        $fromBoard = self::ngnPerUsdcFromWalletRatesBoard();
+        if ($fromBoard !== null && $fromBoard > 0) {
+            return $fromBoard;
+        }
+
+        $fallback = trim((string) ($_ENV['SENDRA_FALLBACK_NGN_PER_USDC'] ?? getenv('SENDRA_FALLBACK_NGN_PER_USDC') ?: ''));
+        if ($fallback !== '' && is_numeric($fallback) && (float) $fallback > 0) {
+            return (float) $fallback;
+        }
+
+        return null;
+    }
+
+    private static function ngnPerUsdcFromWalletRatesBoard(): ?float
+    {
+        try {
+            $ramp = new SendraCentiivRampService();
+            $res = $ramp->getWalletRates('USDC', 'NGN');
+            if (empty($res['success']) || !is_array($res['data'])) {
+                $res = $ramp->getWalletRates();
+            }
+            if (empty($res['success']) || !is_array($res['data'])) {
+                return null;
+            }
+            $payload = $res['data'];
+            $list = [];
+            if (isset($payload['rates']) && is_array($payload['rates'])) {
+                $list = $payload['rates'];
+            } elseif (array_is_list($payload)) {
+                $list = $payload;
+            }
+            foreach ($list as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $source = strtoupper(trim((string) ($row['source'] ?? $row['from'] ?? '')));
+                $target = strtoupper(trim((string) ($row['target'] ?? $row['to'] ?? '')));
+                if (!(($source === 'USDC' && $target === 'NGN') || ($source === 'USDT' && $target === 'NGN'))) {
+                    continue;
+                }
+                foreach (['sellRate', 'sell_rate', 'sell', 'buyRate', 'buy_rate', 'buy', 'rate'] as $k) {
+                    if (isset($row[$k]) && is_numeric($row[$k]) && (float) $row[$k] > 0) {
+                        $raw = (float) $row[$k];
+
+                        return $raw < 1.0 ? (1.0 / $raw) : $raw;
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return null;
+    }
+
+    private static function convertNgnFeeToLocalFiat(?float $feeNgn, ?float $ngnLeg, ?float $destAmt): ?float
+    {
+        if ($feeNgn === null || $feeNgn <= 0) {
+            return null;
+        }
+        if ($ngnLeg !== null && $ngnLeg > 0 && $destAmt !== null && $destAmt > 0) {
+            return round($feeNgn * ($destAmt / $ngnLeg), 2);
+        }
+
+        return round($feeNgn, 2);
     }
 
     /**
@@ -701,26 +1291,37 @@ final class SendraCentiivPayoutReceiptFactory
             $fiatCurrency = 'NGN';
         }
 
-        $rate = null;
-        if (is_array($quote)) {
-            foreach (['rate', 'effectiveRate', 'finalRate', 'exchangeRate', 'fxRate'] as $k) {
-                if (isset($quote[$k]) && is_numeric($quote[$k]) && (float) $quote[$k] > 0) {
-                    $rate = (float) $quote[$k];
-                    break;
-                }
-            }
+        // Prefer NGN-per-crypto. Centiiv on-ramp quotes often return crypto-per-NGN
+        // (e.g. 0.00071) which number_format(..., 2) would show as "0.00".
+        // Do NOT force fromAsset=NGN — that would invert already-correct NGN/USDC rates.
+        $payload = $merged;
+        if (is_array($quote) && $quote !== []) {
+            $payload = array_merge($merged, ['quote' => $quote]);
         }
 
-        if ($rate === null) {
-            $rate = SendraCentiivRampService::extractOfficialNgnRateFromOrder($merged);
-        }
+        $rate = SendraCentiivRampService::ngnPerCryptoFromCentiivQuoteData(
+            $payload,
+            $amountNgn,
+            $withdrawAmount
+        );
 
-        if ($rate === null) {
+        if ($rate === null || $rate <= 0) {
             $summary = SendraCentiivRampService::summarizeQuoteNgn($merged, $withdrawAmount);
             if ($amountNgn !== null && $amountNgn > 0 && $withdrawAmount !== null && $withdrawAmount > 0) {
                 $rate = $amountNgn / $withdrawAmount;
             } elseif ($summary['receive_ngn'] !== null && $withdrawAmount !== null && $withdrawAmount > 0) {
                 $rate = (float) $summary['receive_ngn'] / $withdrawAmount;
+            }
+        }
+
+        // Last resort: raw quote rate, inverted when it looks like crypto-per-fiat.
+        if (($rate === null || $rate <= 0) && is_array($quote)) {
+            foreach (['rate', 'effectiveRate', 'finalRate', 'exchangeRate', 'fxRate'] as $k) {
+                if (isset($quote[$k]) && is_numeric($quote[$k]) && (float) $quote[$k] > 0) {
+                    $raw = (float) $quote[$k];
+                    $rate = $raw < 1.0 ? (1.0 / $raw) : $raw;
+                    break;
+                }
             }
         }
 
@@ -731,7 +1332,10 @@ final class SendraCentiivPayoutReceiptFactory
         $symbol = self::fiatCurrencySymbol($fiatCurrency);
         $decimals = in_array($fiatCurrency, ['XOF', 'XAF', 'UGX', 'RWF', 'TZS', 'ETB'], true) ? 0 : 2;
         $formatted = number_format($rate, $decimals, '.', ',');
-        if (strlen($symbol) > 1 && !in_array($symbol[0], ['₦', '₵', 'E', 'R', 'M', 'T', 'B', 'U'], true)) {
+        // Multibyte symbols (₦) must use mb_* — strlen('₦') is 3 and $symbol[0] is not '₦'.
+        $sym0 = function_exists('mb_substr') ? mb_substr($symbol, 0, 1) : substr($symbol, 0, 1);
+        if (strlen($symbol) > 1 && !in_array($sym0, ['₦', '₵', 'E', 'R', 'M', 'T', 'B', 'U', '$', '£', '€'], true)
+            && !preg_match('/^[\x{20A6}\x{20B5}$]/u', $sym0)) {
             return $formatted . ' ' . $symbol;
         }
 
@@ -1043,10 +1647,10 @@ final class SendraCentiivPayoutReceiptFactory
     private static function formatWhen(?string $iso): string
     {
         if ($iso === null || $iso === '') {
-            return self::formatReceiptNow('M j, Y g:i A');
+            return self::formatReceiptNow('j M Y, g:i A T');
         }
 
-        return self::formatIsoInReceiptTz($iso, 'M j, Y g:i A');
+        return self::formatIsoInReceiptTz($iso, 'j M Y, g:i A T');
     }
 
     private static function formatIsoInReceiptTz(?string $iso, string $pattern): string
@@ -1367,7 +1971,7 @@ final class SendraCentiivPayoutReceiptFactory
      * @param array<string, mixed> $merged Centiiv order / Daya deposit (or similar) payload
      * @param array<string, mixed> $meta
      * @param array<string, mixed> $fulfillment
-     * @param 'centiiv'|'daya'|null $provider Rail that paid the user; null treats as Centiiv
+     * @param 'centiiv'|'daya'|'boundlesspay'|null $provider Rail that paid the user; null treats as Centiiv
      */
     public static function resolveReceiptSenderLabel(
         bool $isIntermediaryPayout = false,
@@ -1393,6 +1997,15 @@ final class SendraCentiivPayoutReceiptFactory
             }
 
             return $env !== '' ? $env : self::DAYA_OFFRAMP_SENDER_NAME;
+        }
+
+        if ($rail === 'boundlesspay' || $rail === 'boundless') {
+            $env = trim((string) ($_ENV['SENDRA_RECEIPT_BOUNDLESSPAY_SENDER_LABEL'] ?? getenv('SENDRA_RECEIPT_BOUNDLESSPAY_SENDER_LABEL') ?: ''));
+            if ($env === '') {
+                $env = trim((string) ($_ENV['SENDRA_RECEIPT_OFFRAMP_SENDER_LABEL'] ?? getenv('SENDRA_RECEIPT_OFFRAMP_SENDER_LABEL') ?: ''));
+            }
+
+            return $env !== '' ? $env : self::BOUNDLESSPAY_OFFRAMP_SENDER_NAME;
         }
 
         if ($isIntermediaryPayout) {

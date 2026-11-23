@@ -9,8 +9,8 @@ use AptosV2\Support\WhatsAppBotResolver;
 
 /**
  * Watches Arc system Transfer logs (18 decimals) and credits inbound USDC
- * to the matching users.arc_address. ERC-20 logs are not read, so one movement
- * is not counted twice.
+ * to matching users.arc_address or users.arc_passkey_address. ERC-20 logs are
+ * not read, so one movement is not counted twice.
  */
 final class SendraArcIndexerService
 {
@@ -63,6 +63,11 @@ final class SendraArcIndexerService
             $this->db->query('SELECT 1 FROM arc_indexer_state LIMIT 1');
             $this->db->query('SELECT 1 FROM arc_deposits LIMIT 1');
             $this->db->query('SELECT arc_address FROM users LIMIT 1');
+            try {
+                $this->db->query('SELECT arc_passkey_address FROM users LIMIT 1');
+            } catch (\Throwable $e) {
+                // Older schema without passkey column — custodial-only index still OK.
+            }
 
             return true;
         } catch (\Throwable $e) {
@@ -154,7 +159,7 @@ final class SendraArcIndexerService
             return;
         }
         $explorer = 'https://explorer.arc.io/tx/' . $hash;
-        $this->notifyAndHistory($user, $amount, $hash, $explorer, $from);
+        $this->notifyAndHistory($user, $amount, $hash, $explorer, $from, $to);
         $stats['credited']++;
     }
 
@@ -163,26 +168,41 @@ final class SendraArcIndexerService
      */
     private function userIndex(): array
     {
-        $stmt = $this->db->query(
-            "SELECT phone_number, arc_address FROM users WHERE arc_address IS NOT NULL AND arc_address != ''"
-        );
+        $sql = "SELECT phone_number, arc_address, arc_passkey_address FROM users
+                WHERE (arc_address IS NOT NULL AND arc_address != '')
+                   OR (arc_passkey_address IS NOT NULL AND arc_passkey_address != '')";
+        try {
+            $stmt = $this->db->query($sql);
+        } catch (\Throwable $e) {
+            $stmt = $this->db->query(
+                "SELECT phone_number, arc_address FROM users WHERE arc_address IS NOT NULL AND arc_address != ''"
+            );
+        }
         $rows = $stmt ? $stmt->fetchAll(\PDO::FETCH_ASSOC) : [];
         $out = [];
         foreach ($rows as $row) {
             if (!is_array($row)) {
                 continue;
             }
-            $addr = strtolower(trim((string) ($row['arc_address'] ?? '')));
-            if ($addr !== '') {
-                $out[$addr] = $row;
+            foreach (['arc_address', 'arc_passkey_address'] as $col) {
+                $addr = strtolower(trim((string) ($row[$col] ?? '')));
+                if ($addr !== '') {
+                    $out[$addr] = $row;
+                }
             }
         }
 
         return $out;
     }
 
-    private function notifyAndHistory(array $user, string $amount, string $hash, string $explorer, ?string $from): void
-    {
+    private function notifyAndHistory(
+        array $user,
+        string $amount,
+        string $hash,
+        string $explorer,
+        ?string $from,
+        ?string $creditedAddress = null
+    ): void {
         $phone = (string) ($user['phone_number'] ?? '');
         if ($phone === '') {
             return;
@@ -191,7 +211,12 @@ final class SendraArcIndexerService
         if ($display === '') {
             $display = $amount;
         }
-        $body = "✅ *USDC credited to your Arc wallet*\n\n*{$display} USDC* is in your Sendra balance.";
+        $walletLabel = 'Arc wallet';
+        $passkey = strtolower(trim((string) ($user['arc_passkey_address'] ?? '')));
+        if ($creditedAddress !== null && $passkey !== '' && strtolower($creditedAddress) === $passkey) {
+            $walletLabel = 'Arc passkey wallet';
+        }
+        $body = "✅ *USDC credited to your {$walletLabel}*\n\n*{$display} USDC* is in your Sendra balance.";
         $phoneId = WhatsAppBotResolver::resolvePhoneNumberIdForOutbound(
             $this->db,
             $phone,
@@ -230,9 +255,11 @@ final class SendraArcIndexerService
             'direction' => 'in',
             'amount' => $amount,
             'currency' => 'USDC',
-            'chain' => 'arc',
             'status' => 'confirmed',
-            'aptos_address' => (string) ($user['arc_address'] ?? ''),
+            'aptos_address' => (string) (
+                $creditedAddress
+                ?: ($user['arc_passkey_address'] ?? $user['arc_address'] ?? '')
+            ),
             'counterparty' => $from ?? '',
             'tx_hash' => $hash,
             'explorer_url' => $explorer,

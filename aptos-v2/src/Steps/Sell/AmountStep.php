@@ -27,7 +27,7 @@ final class AmountStep extends AbstractStep
             $this->reply(
                 $ctx,
                 "Reply with amount and token, e.g. *5 USDC* or *1 USDT*.\n" .
-                "Or cash out Naira with:\n`send 1000 naira to 0123456789 GTBank`\n\nType *cancel* to stop."
+                "Or cash out with:\n`send 1000 naira to 0123456789 GTBank`\n`send 500 zar to 1234567890 Absa`\n\nType *cancel* to stop."
             );
 
             return StepResult::stay(['action' => 'sell_prompt_amount']);

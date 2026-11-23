@@ -82,7 +82,11 @@ final class OrderService
                     'meta' => $opened['meta'] ?? [],
                 ];
             } else {
-                $created = $buySvc->createBuyOrder($from, (string) ($fresh['aptos_address'] ?? $userRow['aptos_address'] ?? ''), $liveCtx);
+                $created = $buySvc->createBuyOrder(
+                    $from,
+                    (string) (\AptosV2\Support\AptosAddress::activeFromUser(is_array($fresh) ? $fresh : $userRow) ?? ''),
+                    $liveCtx
+                );
             }
 
             if (!$created['success']) {
@@ -101,7 +105,7 @@ final class OrderService
                                 $cachedOrder,
                                 $liveCtx,
                                 $from,
-                                (string) ($fresh['aptos_address'] ?? '')
+                                (string) (\AptosV2\Support\AptosAddress::activeFromUser(is_array($fresh) ? $fresh : $userRow) ?? '')
                             ),
                         ];
                     }
@@ -221,7 +225,9 @@ final class OrderService
         }
 
         $fresh = $this->users->findByPhone($from);
-        $aptos = is_array($fresh) ? (string) ($fresh['aptos_address'] ?? '') : '';
+        $aptos = is_array($fresh)
+            ? (string) (\AptosV2\Support\AptosAddress::activeFromUser($fresh) ?? '')
+            : '';
         $meta = $this->metaFromCentiivOrderPayload($cachedOrder, $ctx, $from, $aptos);
         $this->storeOnrampOrder($from, $ctx, $meta, $aptos);
         $this->sendBankMessage($from, $ctx, $bank, $orderId, $meta);
@@ -252,7 +258,7 @@ final class OrderService
             return ['outcome' => 'complete', 'meta' => ['action' => 'buy_order_already_open']];
         }
 
-        $aptos = (string) ($userRow['aptos_address'] ?? '');
+        $aptos = (string) (\AptosV2\Support\AptosAddress::activeFromUser($userRow) ?? '');
         $this->storeOnrampOrder($from, $ctx, $meta, $aptos);
 
         $payDisplay = number_format((float) ($ctx['pay_ngn'] ?? 0), 0, '.', ',');
@@ -427,14 +433,14 @@ final class OrderService
         }
 
         if (!isset($ctx['stellar_address']) || $ctx['stellar_address'] === '') {
-            $ctx['stellar_address'] = (string) ($fresh['stellar_address'] ?? '');
+            $ctx['stellar_address'] = (string) (\AptosV2\Support\StellarAddress::activeFromUser($fresh) ?? '');
         }
         if (!isset($ctx['stellar_deposit_memo']) || $ctx['stellar_deposit_memo'] === '') {
             $ctx['stellar_deposit_memo'] = (string) ($fresh['stellar_deposit_memo'] ?? '');
         }
 
         if (!isset($ctx['arc_address']) || $ctx['arc_address'] === '') {
-            $ctx['arc_address'] = (string) ($fresh['arc_address'] ?? '');
+            $ctx['arc_address'] = (string) (\AptosV2\Support\ArcAddress::activeFromUser($fresh) ?? '');
         }
 
         return $ctx;

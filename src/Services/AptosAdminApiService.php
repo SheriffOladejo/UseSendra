@@ -2,7 +2,6 @@
 
 namespace App\Services;
 
-use AptosV2\Support\ChainNetwork;
 use PDO;
 
 /**
@@ -12,9 +11,7 @@ final class AptosAdminApiService
 {
     private const ONRAMP_TYPES = "'onramp_oneclick_centiiv', 'onramp_daya_aptos'";
 
-    private const OFFRAMP_TYPES = "'offramp_oneclick_centiiv', 'offramp_panora_oneclick_centiiv', 'offramp_centiiv', 'offramp_daya_aptos', 'offramp_stellar_centiiv', 'offramp_arc_centiiv'";
-
-    private const USER_SELECT = 'Id, username, phone_number, aptos_address, stellar_address, arc_address, kyc_verified, created_at';
+    private const OFFRAMP_TYPES = "'offramp_oneclick_centiiv', 'offramp_panora_oneclick_centiiv', 'offramp_centiiv', 'offramp_daya_aptos', 'offramp_stellar_centiiv', 'offramp_arc_centiiv', 'deposit_centiiv_direct_offramp'";
 
     private const RAMP_TYPES = self::ONRAMP_TYPES . ', ' . self::OFFRAMP_TYPES;
 
@@ -67,7 +64,7 @@ final class AptosAdminApiService
         $params = [];
 
         if ($search !== null && $search !== '') {
-            $where .= ' AND (phone_number LIKE :q OR username LIKE :q OR aptos_address LIKE :q) ';
+            $where .= ' AND (phone_number LIKE :q OR username LIKE :q OR aptos_address LIKE :q OR aptos_passkey_address LIKE :q) ';
             $params['q'] = '%' . $search . '%';
         }
 
@@ -80,8 +77,12 @@ final class AptosAdminApiService
         $totalCustomers = (int) $this->scalar('SELECT COUNT(*) FROM users' . $where, $params);
         $activeCustomers = (int) $this->scalar(
             "SELECT COUNT(*) FROM users
-             WHERE pin_hash IS NOT NULL AND pin_hash != ''
-               AND aptos_address IS NOT NULL AND aptos_address != ''"
+             WHERE (
+                (pin_hash IS NOT NULL AND pin_hash != '' AND aptos_address IS NOT NULL AND aptos_address != '')
+                OR (aptos_passkey_address IS NOT NULL AND aptos_passkey_address != '')
+                OR (stellar_passkey_address IS NOT NULL AND stellar_passkey_address != '')
+                OR (arc_passkey_address IS NOT NULL AND arc_passkey_address != '')
+             )"
         );
         $kycVerified = (int) $this->scalar(
             "SELECT COUNT(*) FROM users
@@ -99,6 +100,8 @@ final class AptosAdminApiService
                 username,
                 phone_number,
                 aptos_address,
+                aptos_passkey_address,
+                preferred_aptos_wallet,
                 pin_hash,
                 kyc_verified,
                 smiled_verified,
@@ -118,14 +121,19 @@ final class AptosAdminApiService
                 'kycVerified' => $kycVerified,
                 'kycTotal' => $totalCustomers,
             ],
-            'customers' => array_map(fn (array $r) => [
-                'id' => (int) $r['id'],
-                'name' => $this->displayName($r),
-                'number' => $this->formatPhone((string) ($r['phone_number'] ?? '')),
-                'wallet' => (string) ($r['aptos_address'] ?? ''),
-                'walletShort' => $this->shortAddress((string) ($r['aptos_address'] ?? '')),
-                'kycStatus' => $this->formatKycTier((string) ($r['kyc_tier'] ?? 'inactive')),
-            ], $rows),
+            'customers' => array_map(function (array $r) {
+                $walletInfo = $this->resolveCustomerWalletDisplay($r);
+
+                return [
+                    'id' => (int) $r['id'],
+                    'name' => $this->displayName($r),
+                    'number' => $this->formatPhone((string) ($r['phone_number'] ?? '')),
+                    'wallet' => $walletInfo['wallet'],
+                    'walletShort' => $walletInfo['walletShort'],
+                    'walletType' => $walletInfo['walletType'],
+                    'kycStatus' => $this->formatKycTier((string) ($r['kyc_tier'] ?? 'inactive')),
+                ];
+            }, $rows),
         ];
     }
 
@@ -517,7 +525,12 @@ final class AptosAdminApiService
                 WHEN kyc_tier >= 3 OR address_verified = 1 OR smiled_verified = 1 THEN 'tier3'
                 WHEN kyc_tier >= 2 OR (liveness_verified = 1 AND kyc_verified = 1) THEN 'tier2'
                 WHEN kyc_tier >= 1 OR kyc_verified = 1 THEN 'tier1'
-                WHEN pin_hash IS NOT NULL AND pin_hash != '' AND aptos_address IS NOT NULL AND aptos_address != '' THEN 'tier0'
+                WHEN (
+                    (pin_hash IS NOT NULL AND pin_hash != '' AND aptos_address IS NOT NULL AND aptos_address != '')
+                    OR (aptos_passkey_address IS NOT NULL AND aptos_passkey_address != '')
+                    OR (stellar_passkey_address IS NOT NULL AND stellar_passkey_address != '')
+                    OR (arc_passkey_address IS NOT NULL AND arc_passkey_address != '')
+                ) THEN 'tier0'
                 ELSE 'inactive'
             END
         ";
@@ -761,6 +774,38 @@ final class AptosAdminApiService
         return $phone;
     }
 
+    /**
+     * Prefer active Aptos wallet (passkey or custodial) for admin customer list.
+     *
+     * @param array<string, mixed> $row
+     * @return array{wallet: string, walletShort: string, walletType: string}
+     */
+    private function resolveCustomerWalletDisplay(array $row): array
+    {
+        $active = \AptosV2\Support\AptosAddress::activeFromUser([
+            'aptos_address' => (string) ($row['aptos_address'] ?? ''),
+            'aptos_passkey_address' => (string) ($row['aptos_passkey_address'] ?? ''),
+            'preferred_aptos_wallet' => (string) ($row['preferred_aptos_wallet'] ?? 'custodial'),
+        ]);
+        $wallet = $active ?? '';
+        if ($wallet === '') {
+            return ['wallet' => '', 'walletShort' => '—', 'walletType' => 'none'];
+        }
+
+        $passkey = \AptosV2\Support\AptosAddress::passkeyFromUser([
+            'aptos_passkey_address' => (string) ($row['aptos_passkey_address'] ?? ''),
+        ]);
+        $type = ($passkey !== null && \AptosV2\Support\AptosAddress::equals($wallet, $passkey))
+            ? 'passkey'
+            : 'custodial';
+
+        return [
+            'wallet' => $wallet,
+            'walletShort' => $this->shortAddress($wallet),
+            'walletType' => $type,
+        ];
+    }
+
     private function shortAddress(string $addr): string
     {
         if ($addr === '') {
@@ -816,24 +861,16 @@ final class AptosAdminApiService
         $userRow = null;
         $targetPhone = null;
         $targetCounterparty = null;
-        $resolvedChain = null;
-        $matchedHistoryRow = null;
-        $looksLikeHash = $this->looksLikeTxHash($q);
 
-        // Match any-chain tx hash or history row id first (do not assume 0x = Aptos).
-        if ($looksLikeHash || strlen($q) >= 30) {
+        // If q is an Aptos Tx Hash or Transaction ID
+        if (str_starts_with($q, '0x') || strlen($q) >= 30) {
             $txHist = $this->fetchAll(
-                'SELECT * FROM transaction_history WHERE tx_hash = :q OR id = :q ORDER BY created_at DESC LIMIT 1',
+                'SELECT * FROM transaction_history WHERE tx_hash = :q OR id = :q LIMIT 1',
                 ['q' => $q]
             )[0] ?? null;
             if ($txHist) {
-                $matchedHistoryRow = $txHist;
                 $targetPhone = $txHist['user_phone'] ?? null;
                 $targetCounterparty = $txHist['counterparty'] ?? null;
-                $resolvedChain = ChainNetwork::resolve(
-                    (string) ($txHist['chain'] ?? ''),
-                    (string) ($txHist['explorer_url'] ?? '')
-                );
             }
         }
 
@@ -841,21 +878,19 @@ final class AptosAdminApiService
             $targetPhone = $phoneNorm;
         }
 
-        $userCols = self::USER_SELECT . ', (' . $this->kycTierSql() . ') AS kyc_tier';
-
         if ($targetPhone) {
             $userRow = $this->fetchAll(
-                "SELECT {$userCols}
-                 FROM users WHERE phone_number = :p OR phone_number LIKE :lp LIMIT 1",
+                'SELECT Id, username, phone_number, aptos_address, aptos_passkey_address, preferred_aptos_wallet,
+                        kyc_verified, created_at, (' . $this->kycTierSql() . ') AS kyc_tier
+                 FROM users WHERE phone_number = :p OR phone_number LIKE :lp LIMIT 1',
                 ['p' => $targetPhone, 'lp' => '%' . $targetPhone . '%']
             )[0] ?? null;
         }
-        if (!$userRow && $looksLikeHash && strlen($q) <= 70) {
+        if (!$userRow && str_starts_with($q, '0x') && strlen($q) < 60) {
             $userRow = $this->fetchAll(
-                "SELECT {$userCols}
-                 FROM users
-                 WHERE aptos_address = :addr OR stellar_address = :addr OR arc_address = :addr
-                 LIMIT 1",
+                'SELECT Id, username, phone_number, aptos_address, aptos_passkey_address, preferred_aptos_wallet,
+                        kyc_verified, created_at, (' . $this->kycTierSql() . ') AS kyc_tier
+                 FROM users WHERE aptos_address = :addr OR aptos_passkey_address = :addr LIMIT 1',
                 ['addr' => $q]
             )[0] ?? null;
         }
@@ -863,18 +898,13 @@ final class AptosAdminApiService
         $userPhone = $userRow['phone_number'] ?? $targetPhone;
 
         // 2. Offramp Outcome DB record
-        $specificHashLookup = $looksLikeHash && strlen($q) >= 40;
+        $specificHexLookup = str_starts_with(strtolower($q), '0x') && strlen($q) >= 42;
         $outcomeRow = null;
-        if ($specificHashLookup) {
+        if ($specificHexLookup) {
             $outcomeRow = $this->fetchAll(
-                'SELECT * FROM sendra_offramp_outcomes
-                 WHERE aptos_tx_hash = :q OR oneclick_deposit_address = :q
-                 ORDER BY id DESC LIMIT 1',
+                'SELECT * FROM sendra_offramp_outcomes WHERE aptos_tx_hash = :q OR oneclick_deposit_address = :q ORDER BY id DESC LIMIT 1',
                 ['q' => $q]
             )[0] ?? null;
-            if ($outcomeRow && $resolvedChain === null) {
-                $resolvedChain = $this->chainFromOfframpPath((string) ($outcomeRow['offramp_path'] ?? ''));
-            }
         }
         if (!$outcomeRow && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $q)) {
             $outcomeRow = $this->fetchAll(
@@ -882,22 +912,18 @@ final class AptosAdminApiService
                 ['q' => $q]
             )[0] ?? null;
         }
-        // Phone / generic search: latest outcome. Skip this for a specific tx hash so
+        // Phone / generic search: latest outcome. Skip this for a specific Aptos hash so
         // row-click does not attach an unrelated newer stellar_native/oneclick outcome.
-        if (!$outcomeRow && !$specificHashLookup && $userPhone) {
+        if (!$outcomeRow && !$specificHexLookup && $userPhone) {
             $outcomeRow = $this->fetchAll(
                 'SELECT * FROM sendra_offramp_outcomes WHERE user_phone = :p OR centiiv_order_id = :q ORDER BY id DESC LIMIT 1',
                 ['p' => $userPhone, 'q' => $q]
             )[0] ?? null;
-        } elseif (!$outcomeRow && !$specificHashLookup) {
+        } elseif (!$outcomeRow && !$specificHexLookup) {
             $outcomeRow = $this->fetchAll(
                 'SELECT * FROM sendra_offramp_outcomes WHERE centiiv_order_id = :q ORDER BY id DESC LIMIT 1',
                 ['q' => $q]
             )[0] ?? null;
-        }
-
-        if ($resolvedChain === null && $outcomeRow) {
-            $resolvedChain = $this->chainFromOfframpPath((string) ($outcomeRow['offramp_path'] ?? ''));
         }
 
         // 3. Pending order file
@@ -943,55 +969,35 @@ final class AptosAdminApiService
             }
         }
 
-        // 5. Resolve 1Click / native pending context (skip Aptos-only 1Click probes for Arc/Stellar)
-        $allowOneClickProbe = $resolvedChain === null
-            || $resolvedChain === ChainNetwork::APTOS
-            || in_array((string) ($outcomeRow['offramp_path'] ?? ''), ['oneclick', 'panora_oneclick'], true);
-
-        $pendingOneClick = null;
-        $pendingNative = null;
-        if ($allowOneClickProbe) {
-            $pendingOneClick = $this->findOneClickPendingContext(
-                $q,
-                $userPhone,
-                $centiivOrderId,
-                is_string($targetCounterparty) ? $targetCounterparty : null
-            );
-        }
-        if ($resolvedChain === ChainNetwork::STELLAR || $resolvedChain === ChainNetwork::ARC || !$allowOneClickProbe) {
-            $pendingNative = $this->findNativeOfframpPendingContext(
-                $q,
-                $userPhone,
-                $centiivOrderId,
-                $resolvedChain
-            );
-        }
-
+        // 5. Resolve 1Click deposit address from outcome / history / pending meta
+        $pendingOneClick = $this->findOneClickPendingContext(
+            $q,
+            $userPhone,
+            $centiivOrderId,
+            is_string($targetCounterparty) ? $targetCounterparty : null
+        );
         $oneClickAddress = null;
-        if ($allowOneClickProbe) {
-            if (!empty($outcomeRow['oneclick_deposit_address'])) {
-                $oneClickAddress = (string) $outcomeRow['oneclick_deposit_address'];
-            } elseif (!empty($pendingOneClick['deposit_address'])) {
-                $oneClickAddress = (string) $pendingOneClick['deposit_address'];
-            } elseif ($targetCounterparty && str_starts_with(strtolower((string) $targetCounterparty), '0x') && strlen((string) $targetCounterparty) >= 42) {
-                $oneClickAddress = (string) $targetCounterparty;
-            }
+        if (!empty($outcomeRow['oneclick_deposit_address'])) {
+            $oneClickAddress = (string) $outcomeRow['oneclick_deposit_address'];
+        } elseif (!empty($pendingOneClick['deposit_address'])) {
+            $oneClickAddress = (string) $pendingOneClick['deposit_address'];
+        } elseif ($targetCounterparty && str_starts_with(strtolower((string) $targetCounterparty), '0x') && strlen((string) $targetCounterparty) >= 42) {
+            $oneClickAddress = (string) $targetCounterparty;
         }
 
         $oneClickData = null;
         $oneClickService = new SendraOneClickService();
 
-        // Aptos deposit addresses and tx hashes are both 0x + 64 hex — try status first (Aptos path only).
-        if ($allowOneClickProbe && !$oneClickAddress && str_starts_with(strtolower($q), '0x') && strlen($q) >= 42 && $oneClickService->isConfigured()) {
+        // Aptos deposit addresses and tx hashes are both 0x + 64 hex — try status first.
+        if (!$oneClickAddress && str_starts_with(strtolower($q), '0x') && strlen($q) >= 42 && $oneClickService->isConfigured()) {
             $ocProbe = $oneClickService->getStatus($q);
             if (!empty($ocProbe['success']) && !empty($ocProbe['data']['status'])) {
                 $oneClickAddress = $q;
                 $oneClickData = $ocProbe['data'];
-                $resolvedChain = $resolvedChain ?? ChainNetwork::APTOS;
             }
         }
 
-        if ($allowOneClickProbe && !$oneClickData && $oneClickAddress && $oneClickService->isConfigured()) {
+        if (!$oneClickData && $oneClickAddress && $oneClickService->isConfigured()) {
             $ocRes = $oneClickService->getStatus($oneClickAddress);
             if ($ocRes['success'] && !empty($ocRes['data'])) {
                 $oneClickData = $ocRes['data'];
@@ -999,7 +1005,7 @@ final class AptosAdminApiService
         }
 
         // Pending row may only have correlation id; still prefer deposit address for /v0/status.
-        if ($allowOneClickProbe && !$oneClickData && !empty($pendingOneClick['deposit_address']) && $oneClickService->isConfigured()) {
+        if (!$oneClickData && !empty($pendingOneClick['deposit_address']) && $oneClickService->isConfigured()) {
             $oneClickAddress = (string) $pendingOneClick['deposit_address'];
             $ocRes = $oneClickService->getStatus($oneClickAddress);
             if ($ocRes['success'] && !empty($ocRes['data'])) {
@@ -1008,7 +1014,7 @@ final class AptosAdminApiService
         }
 
         // If $q is an Aptos transaction hash, recover deposit from PM2 logs as last resort.
-        if ($allowOneClickProbe && !$oneClickData && str_starts_with(strtolower($q), '0x') && strlen($q) >= 60 && $oneClickService->isConfigured()) {
+        if (!$oneClickData && str_starts_with(strtolower($q), '0x') && strlen($q) >= 60 && $oneClickService->isConfigured()) {
             $logPath = '/root/.pm2/logs/aptos-service-out.log';
             if (file_exists($logPath)) {
                 $cmd = 'grep -B 20 ' . escapeshellarg($q) . ' ' . escapeshellarg($logPath) . ' | tail -n 30';
@@ -1029,7 +1035,7 @@ final class AptosAdminApiService
         }
 
         // Fallback: search PM2 log for user Aptos address if still not found
-        if ($allowOneClickProbe && !$oneClickData && $userRow && !empty($userRow['aptos_address']) && $oneClickService->isConfigured()) {
+        if (!$oneClickData && $userRow && !empty($userRow['aptos_address']) && $oneClickService->isConfigured()) {
             $userAptosAddr = $userRow['aptos_address'];
             $logPath = '/root/.pm2/logs/aptos-service-out.log';
             if (file_exists($logPath)) {
@@ -1050,11 +1056,11 @@ final class AptosAdminApiService
             }
         }
 
-        // Prefer pending Centiiv order when the selected tx is a 1Click or native offramp.
+        // Prefer pending Centiiv order when the selected tx is a 1Click offramp.
         $pendingCentiivId = !empty($pendingOneClick['centiiv_order_id'])
             ? (string) $pendingOneClick['centiiv_order_id']
-            : (!empty($pendingNative['centiiv_order_id']) ? (string) $pendingNative['centiiv_order_id'] : '');
-        if ($pendingCentiivId !== '' && ($centiivOrderId === null || $specificHashLookup)) {
+            : '';
+        if ($pendingCentiivId !== '' && ($centiivOrderId === null || $specificHexLookup)) {
             $centiivOrderId = $pendingCentiivId;
             $centiivData = null;
             try {
@@ -1092,8 +1098,8 @@ final class AptosAdminApiService
             $refundTo = $oneClickData['quoteResponse']['quoteRequest']['refundTo'] ?? null;
             if ($refundTo && str_starts_with($refundTo, '0x')) {
                 $userRow = $this->fetchAll(
-                    "SELECT {$userCols}
-                     FROM users WHERE aptos_address = :addr LIMIT 1",
+                    'SELECT Id, username, phone_number, aptos_address, kyc_verified, created_at, (' . $this->kycTierSql() . ') AS kyc_tier
+                     FROM users WHERE aptos_address = :addr LIMIT 1',
                     ['addr' => $refundTo]
                 )[0] ?? null;
                 if ($userRow && !empty($userRow['phone_number'])) {
@@ -1109,14 +1115,11 @@ final class AptosAdminApiService
                 'SELECT * FROM transaction_history WHERE user_phone = :p ORDER BY created_at DESC LIMIT 30',
                 ['p' => $userPhone]
             );
-        } elseif ($looksLikeHash) {
+        } elseif (str_starts_with($q, '0x')) {
             $historyRows = $this->fetchAll(
                 'SELECT * FROM transaction_history WHERE tx_hash = :tx ORDER BY created_at DESC LIMIT 30',
                 ['tx' => $q]
             );
-        }
-        if ($historyRows === [] && is_array($matchedHistoryRow)) {
-            $historyRows = [$matchedHistoryRow];
         }
 
         // Calculate conversion rate, effective rate, fees (0.5%), and shortfall for offramp outcome
@@ -1154,181 +1157,40 @@ final class AptosAdminApiService
             $outcomeRow['shortfall'] = '₦' . number_format($shortfallVal, 2);
         }
 
-        $aptosWallet = (string) ($userRow['aptos_address'] ?? '');
-        $stellarWallet = (string) ($userRow['stellar_address'] ?? '');
-        $arcWallet = (string) ($userRow['arc_address'] ?? '');
-
-        return [
-            'query' => $q,
-            'resolvedChain' => $resolvedChain,
-            'user' => $userRow ? [
+        $inspectUser = null;
+        if (is_array($userRow)) {
+            $walletInfo = $this->resolveCustomerWalletDisplay($userRow);
+            $inspectUser = [
                 'id' => (int) $userRow['Id'],
                 'name' => $this->displayName($userRow),
                 'phone' => (string) ($userRow['phone_number'] ?? ''),
-                'wallet' => $aptosWallet,
-                'walletShort' => $this->shortAddress($aptosWallet),
-                'wallets' => [
-                    'aptos' => $aptosWallet,
-                    'aptosShort' => $this->shortAddress($aptosWallet),
-                    'stellar' => $stellarWallet,
-                    'stellarShort' => $this->shortAddress($stellarWallet),
-                    'arc' => $arcWallet,
-                    'arcShort' => $this->shortAddress($arcWallet),
-                ],
+                'wallet' => $walletInfo['wallet'],
+                'walletShort' => $walletInfo['walletShort'],
+                'walletType' => $walletInfo['walletType'],
                 'kycTier' => (string) ($userRow['kyc_tier'] ?? 'tier0'),
                 'createdAt' => (string) ($userRow['created_at'] ?? ''),
-            ] : null,
+            ];
+        }
+
+        return [
+            'query' => $q,
+            'user' => $inspectUser,
             'offrampOutcome' => $outcomeRow,
             'pendingOrder' => $pendingOrderData,
-            'pendingNative' => $pendingNative,
             'centiivOrderId' => $centiivOrderId,
             'centiiv' => $centiivData,
             'oneClickAddress' => $oneClickAddress,
             'oneClick' => $oneClickData,
-            'history' => array_map(fn ($r) => $this->mapInspectHistoryRow($r), $historyRows),
+            'history' => array_map(fn ($r) => [
+                'id' => (string) ($r['id'] ?? ''),
+                'type' => (string) ($r['activity_type'] ?? ''),
+                'amount' => (string) ($r['amount'] ?? '0'),
+                'currency' => (string) ($r['currency'] ?? 'USDT'),
+                'status' => (string) ($r['status'] ?? 'completed'),
+                'txHash' => (string) ($r['tx_hash'] ?? ''),
+                'createdAt' => (string) ($r['created_at'] ?? ''),
+            ], $historyRows),
         ];
-    }
-
-    private function looksLikeTxHash(string $q): bool
-    {
-        if (str_starts_with(strtolower($q), '0x') && strlen($q) >= 42) {
-            return true;
-        }
-        // Stellar hashes are 64 hex without 0x
-        return (bool) preg_match('/^[0-9a-fA-F]{64}$/', $q);
-    }
-
-    private function chainFromOfframpPath(string $path): ?string
-    {
-        $path = strtolower(trim($path));
-        if ($path === '') {
-            return null;
-        }
-        if (str_contains($path, 'stellar')) {
-            return ChainNetwork::STELLAR;
-        }
-        if (str_contains($path, 'arc')) {
-            return ChainNetwork::ARC;
-        }
-        if (str_contains($path, 'oneclick') || str_contains($path, 'panora') || str_contains($path, 'daya')) {
-            return ChainNetwork::APTOS;
-        }
-
-        return null;
-    }
-
-    /**
-     * @param array<string, mixed> $r
-     * @return array<string, mixed>
-     */
-    private function mapInspectHistoryRow(array $r): array
-    {
-        $chain = ChainNetwork::resolve(
-            (string) ($r['chain'] ?? ''),
-            (string) ($r['explorer_url'] ?? '')
-        );
-        $hash = (string) ($r['tx_hash'] ?? '');
-        $explorer = trim((string) ($r['explorer_url'] ?? ''));
-        if ($explorer === '' && $hash !== '') {
-            $explorer = ChainNetwork::explorerUrlForHash($chain, $hash);
-        }
-        $direction = (string) ($r['direction'] ?? '');
-        $type = (string) ($r['activity_type'] ?? '');
-        if ($type === '') {
-            $type = $direction === 'in' ? 'deposit' : ($direction === 'out' ? 'withdrawal' : '');
-        }
-
-        return [
-            'id' => (string) ($r['id'] ?? ''),
-            'type' => $type,
-            'direction' => $direction,
-            'amount' => (string) ($r['amount'] ?? '0'),
-            'currency' => (string) ($r['currency'] ?? 'USDT'),
-            'chain' => $chain,
-            'chainLabel' => ChainNetwork::label($chain),
-            'status' => (string) ($r['status'] ?? 'completed'),
-            'txHash' => $hash,
-            'explorerUrl' => $explorer,
-            'createdAt' => (string) ($r['created_at'] ?? ''),
-        ];
-    }
-
-    /**
-     * Locate native Stellar/Arc offramp pending row for inspector lookups.
-     *
-     * @return array{centiiv_order_id?: string, tx_hash?: string, tx_type?: string, chain?: string}|null
-     */
-    private function findNativeOfframpPendingContext(
-        string $query,
-        ?string $userPhone,
-        ?string $centiivOrderId,
-        ?string $chain
-    ): ?array {
-        $types = match ($chain) {
-            ChainNetwork::STELLAR => "'offramp_stellar_centiiv'",
-            ChainNetwork::ARC => "'offramp_arc_centiiv'",
-            default => "'offramp_stellar_centiiv', 'offramp_arc_centiiv'",
-        };
-
-        $candidates = [];
-        if ($centiivOrderId) {
-            $candidates[] = $this->fetchAll(
-                "SELECT id, tx_type, tx_hash, human_description
-                 FROM pending_transactions
-                 WHERE tx_type IN ({$types})
-                   AND (human_description LIKE :like OR human_description LIKE :like2)
-                 ORDER BY created_at DESC LIMIT 5",
-                [
-                    'like' => '%"centiiv_order_id":"' . $centiivOrderId . '"%',
-                    'like2' => '%' . $centiivOrderId . '%',
-                ]
-            );
-        }
-        if ($this->looksLikeTxHash($query)) {
-            $candidates[] = $this->fetchAll(
-                "SELECT id, tx_type, tx_hash, human_description
-                 FROM pending_transactions
-                 WHERE tx_type IN ({$types})
-                   AND (tx_hash = :q OR human_description LIKE :like)
-                 ORDER BY created_at DESC LIMIT 5",
-                ['q' => $query, 'like' => '%' . $query . '%']
-            );
-        }
-        if ($userPhone && $centiivOrderId === null && !$this->looksLikeTxHash($query)) {
-            $candidates[] = $this->fetchAll(
-                "SELECT id, tx_type, tx_hash, human_description
-                 FROM pending_transactions
-                 WHERE user_phone = :p AND tx_type IN ({$types})
-                 ORDER BY created_at DESC LIMIT 1",
-                ['p' => $userPhone]
-            );
-        }
-
-        foreach ($candidates as $rows) {
-            foreach ($rows as $row) {
-                $meta = json_decode((string) ($row['human_description'] ?? ''), true);
-                if (!is_array($meta)) {
-                    $meta = [];
-                }
-                $centiiv = trim((string) ($meta['centiiv_order_id'] ?? ''));
-                $txType = (string) ($row['tx_type'] ?? '');
-                $out = [
-                    'tx_hash' => (string) ($row['tx_hash'] ?? ''),
-                    'tx_type' => $txType,
-                    'chain' => str_contains($txType, 'stellar')
-                        ? ChainNetwork::STELLAR
-                        : (str_contains($txType, 'arc') ? ChainNetwork::ARC : ($chain ?? ChainNetwork::APTOS)),
-                ];
-                if ($centiiv !== '') {
-                    $out['centiiv_order_id'] = $centiiv;
-                }
-                if ($centiiv !== '' || $out['tx_hash'] !== '') {
-                    return $out;
-                }
-            }
-        }
-
-        return null;
     }
 
     /**

@@ -66,6 +66,21 @@ final class StellarServiceClient
     }
 
     /**
+     * Operator G fee-sponsors a pre-authorized Soroban call (OZ passkey kit).
+     *
+     * @param list<string> $auth
+     * @return array<string, mixed>
+     */
+    public function submitFuncAuth(string $func, array $auth, int $timeoutSeconds = 120): array
+    {
+        return $this->postJson(
+            $this->baseUrl() . '/transactions/submit-func-auth',
+            ['func' => $func, 'auth' => $auth],
+            $timeoutSeconds
+        );
+    }
+
+    /**
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */

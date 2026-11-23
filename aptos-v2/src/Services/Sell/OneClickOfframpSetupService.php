@@ -82,7 +82,7 @@ final class OneClickOfframpSetupService
 
         $asset = (string) ($pending['currency'] ?? $sellCtx['asset'] ?? 'USDC');
         $amountStr = (string) ($pending['amount'] ?? $sellCtx['crypto_amount'] ?? '');
-        $refundAptos = trim((string) ($user['aptos_address'] ?? ''));
+        $refundAptos = (string) (\AptosV2\Support\AptosAddress::activeFromUser($user) ?? '');
         if ($refundAptos === '') {
             return $fail('❌ Missing Aptos address on your account. Contact support.');
         }

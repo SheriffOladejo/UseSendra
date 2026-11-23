@@ -1,10 +1,10 @@
 <?php
 
 /**
- * Poll 1Click for incoming Solana cross-chain deposits (USDT/USDC -> Aptos).
+ * Poll 1Click for incoming cross-chain deposits (Solana/Base/Arbitrum/etc → Aptos).
  *
  * Crontab example (every minute):
- *   * * * * * php /var/www/html/coinectra/src/scripts/cron_oneclick_deposit_poll.php >> /var/log/oneclick_deposit_poll.log 2>&1
+ *   * * * * * php /var/www/sendra/wallet/src/scripts/cron_oneclick_deposit_poll.php >> /var/log/oneclick_deposit_poll.log 2>&1
  */
 
 declare(strict_types=1);
@@ -31,9 +31,8 @@ if (!$oneClick->isConfigured()) {
 }
 
 $stmt = $db->query("
-    SELECT pt.id, pt.user_id, pt.amount, pt.currency, pt.human_description, pt.created_at, u.phone_number
+    SELECT pt.id, pt.user_phone, pt.amount, pt.currency, pt.human_description, pt.created_at
     FROM pending_transactions pt
-    LEFT JOIN users u ON u.Id = pt.user_id
     WHERE pt.tx_type IN ('deposit_1click_solana', 'deposit_1click_crosschain')
       AND pt.status = 'pending'
 ");
@@ -55,10 +54,18 @@ foreach ($rows as $row) {
         continue;
     }
 
-    $phoneId = (string) ($meta['origin_whatsapp_phone_id'] ?? $aptosPhoneId);
-    $phone = (string) ($row['phone_number'] ?? '');
+    $phone = (string) ($row['user_phone'] ?? '');
     $asset = (string) ($row['currency'] ?? 'USDC');
-    $userWa = \App\Services\WhatsAppBotResolver::serviceForPhoneId($phoneId, $access);
+    $phoneId = \AptosV2\Support\WhatsAppBotResolver::resolvePhoneNumberIdForOutbound(
+        $db,
+        $phone,
+        $meta,
+        $aptosPhoneId
+    );
+    if ($phoneId === '') {
+        $phoneId = $aptosPhoneId;
+    }
+    $userWa = new \App\Services\WhatsAppService($access, $phoneId);
 
     $st = $oneClick->getStatus($depositAddress);
     if (!($st['success'] ?? false) || !is_array($st['parsed'] ?? null)) {
@@ -75,26 +82,55 @@ foreach ($rows as $row) {
             ?? (string) $row['amount'];
 
         $network = (string) ($meta['network'] ?? 'Solana');
+        $txHash = (string) (
+            $swapDetails['destinationTxHash']
+            ?? $swapDetails['destinationChainTxHashes'][0]
+            ?? $parsed['destinationTxHash']
+            ?? ''
+        );
 
-        // Mark completed
-        $up = $db->prepare("UPDATE pending_transactions SET status = 'completed' WHERE id = ?");
-        $up->execute([$row['id']]);
+        $meta['oneclick_swap_status'] = $status;
+        $meta['oneclick_completed_at'] = gmdate('c');
+        $meta['received_amount'] = $receivedAmount;
 
-        // Insert into transaction_history
-        try {
-            $txh = $db->prepare("
-                INSERT INTO transaction_history 
-                (user_id, type, amount, currency, status, human_description, created_at)
-                VALUES (?, 'deposit_crosschain', ?, ?, 'completed', ?, NOW())
-            ");
-            $txh->execute([
-                $row['user_id'],
-                $receivedAmount,
-                $asset,
-                "Deposit {$asset} from {$network} via 1Click (Address: {$depositAddress})"
-            ]);
-        } catch (\Throwable $e) {
-            error_log("Failed to insert transaction_history for deposit row {$row['id']}: " . $e->getMessage());
+        $up = $db->prepare(
+            "UPDATE pending_transactions
+             SET status = 'confirmed', tx_hash = ?, human_description = ?
+             WHERE id = ?"
+        );
+        $up->execute([
+            $txHash !== '' ? substr($txHash, 0, 100) : null,
+            json_encode($meta, JSON_UNESCAPED_UNICODE),
+            $row['id'],
+        ]);
+
+        // Aptos indexer usually records the inbound credit; insert only if missing.
+        if ($phone !== '' && $txHash !== '') {
+            try {
+                $exists = $db->prepare(
+                    'SELECT 1 FROM transaction_history WHERE user_phone = ? AND tx_hash = ? LIMIT 1'
+                );
+                $exists->execute([$phone, $txHash]);
+                if ($exists->fetchColumn() === false) {
+                    $histId = bin2hex(random_bytes(16));
+                    $txh = $db->prepare('
+                        INSERT INTO transaction_history
+                            (id, user_phone, direction, amount, currency, chain, status, aptos_address, counterparty, tx_hash, created_at)
+                        VALUES
+                            (?, ?, \'in\', ?, ?, \'aptos\', \'confirmed\', NULL, ?, ?, NOW())
+                    ');
+                    $txh->execute([
+                        $histId,
+                        $phone,
+                        $receivedAmount,
+                        $asset,
+                        substr($depositAddress, 0, 70),
+                        substr($txHash, 0, 100),
+                    ]);
+                }
+            } catch (\Throwable $e) {
+                error_log("Failed to insert transaction_history for deposit row {$row['id']}: " . $e->getMessage());
+            }
         }
 
         if ($phone !== '' && $userWa !== null) {
@@ -110,14 +146,18 @@ foreach ($rows as $row) {
         }
         echo "Deposit transaction #{$row['id']} completed successfully.\n";
     } elseif ($status === 'EXPIRED' || $status === 'FAILED' || $status === 'REFUNDED') {
-        $up = $db->prepare("UPDATE pending_transactions SET status = 'failed' WHERE id = ?");
-        $up->execute([$row['id']]);
+        $meta['oneclick_swap_status'] = $status;
+        $up = $db->prepare(
+            "UPDATE pending_transactions SET status = 'failed', human_description = ? WHERE id = ?"
+        );
+        $up->execute([json_encode($meta, JSON_UNESCAPED_UNICODE), $row['id']]);
 
         if ($phone !== '' && $userWa !== null) {
+            $network = (string) ($meta['network'] ?? 'cross-chain');
             $userWa->sendMessage(
                 $phone,
                 "ℹ️ *Deposit Status Update*\n\n" .
-                "Your Solana deposit request (Address: `{$depositAddress}`) has expired or was refunded.\n\n" .
+                "Your {$network} deposit request (Address: `{$depositAddress}`) has expired or was refunded.\n\n" .
                 "Type *deposit* anytime to request a fresh deposit address."
             );
         }

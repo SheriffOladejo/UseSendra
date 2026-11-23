@@ -5,24 +5,78 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Models\User;
+use AptosV2\Support\AptosAddress;
+use AptosV2\Support\AptosPasskeyUrls;
 use AptosV2\Support\AptosServiceClient;
+use AptosV2\Support\ArcAddress;
+use AptosV2\Support\ArcPasskeyUrls;
+use AptosV2\Support\ArcServiceClient;
+use AptosV2\Support\ArcWalletService;
+use AptosV2\Support\StellarAddress;
+use AptosV2\Support\StellarPasskeyUrls;
+use AptosV2\Support\StellarServiceClient;
+use AptosV2\Support\StellarWalletService;
 
 /**
  * Escrow-backed voucher lifecycle: fund escrow, release to recipient, refund on expiry.
+ * Chains: Aptos (FA), Stellar (Soroban C escrow), Arc (EOA escrow).
  */
 final class SendraVoucherService
 {
+    private StellarServiceClient $stellarClient;
+    private ArcServiceClient $arcClient;
+
     public function __construct(
         private \PDO $db,
         private WhatsAppService $whatsapp,
         private User $userModel,
         private AptosServiceClient $aptosClient,
+        ?StellarServiceClient $stellarClient = null,
+        ?ArcServiceClient $arcClient = null,
     ) {
+        $this->stellarClient = $stellarClient ?? new StellarServiceClient();
+        $this->arcClient = $arcClient ?? new ArcServiceClient();
+    }
+
+    public static function normalizeChain(string $chain): string
+    {
+        $chain = strtolower(trim($chain));
+
+        return in_array($chain, ['aptos', 'stellar', 'arc'], true) ? $chain : 'aptos';
+    }
+
+    public static function escrowAddressForChain(string $chain): string
+    {
+        $chain = self::normalizeChain($chain);
+
+        return match ($chain) {
+            'stellar' => trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_STELLAR_ADDRESS'] ?? getenv('SENDRA_VOUCHER_ESCROW_STELLAR_ADDRESS') ?: '')),
+            'arc' => trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_ARC_ADDRESS'] ?? getenv('SENDRA_VOUCHER_ESCROW_ARC_ADDRESS') ?: '')),
+            default => trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_ADDRESS'] ?? getenv('SENDRA_VOUCHER_ESCROW_ADDRESS') ?: '')),
+        };
+    }
+
+    public static function escrowKeyForChain(string $chain): string
+    {
+        $chain = self::normalizeChain($chain);
+
+        return match ($chain) {
+            'stellar' => trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_STELLAR_ENCRYPTED_PRIVATE_KEY'] ?? getenv('SENDRA_VOUCHER_ESCROW_STELLAR_ENCRYPTED_PRIVATE_KEY') ?: '')),
+            'arc' => trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_ARC_ENCRYPTED_PRIVATE_KEY'] ?? getenv('SENDRA_VOUCHER_ESCROW_ARC_ENCRYPTED_PRIVATE_KEY') ?: '')),
+            default => trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_ENCRYPTED_PRIVATE_KEY'] ?? getenv('SENDRA_VOUCHER_ESCROW_ENCRYPTED_PRIVATE_KEY') ?: '')),
+        };
+    }
+
+    public static function isEscrowConfiguredForChain(string $chain): bool
+    {
+        return self::escrowAddressForChain($chain) !== '' && self::escrowKeyForChain($chain) !== '';
     }
 
     public function isEscrowConfigured(): bool
     {
-        return $this->escrowAddress() !== '' && $this->escrowEncryptedPrivateKey() !== '';
+        return self::isEscrowConfiguredForChain('aptos')
+            || self::isEscrowConfiguredForChain('stellar')
+            || self::isEscrowConfiguredForChain('arc');
     }
 
     public function pendingEscrowVoucherCount(string $phone): int
@@ -39,109 +93,115 @@ final class SendraVoucherService
     }
 
     /**
-     * Convert a PIN-confirmed pending transaction into an escrow-funded voucher.
-     *
      * @param array<string, mixed> $sender
      * @param array<string, mixed> $pending
      * @return array{success: bool, voucher_id?: string, tx_hash?: string, explorer_url?: string, error?: string}
      */
     public function finalizeEscrowFunding(array $sender, array $pending): array
     {
-        if (!$this->isEscrowConfigured()) {
-            return ['success' => false, 'error' => 'Voucher escrow wallet is not configured.'];
+        $meta = $this->decodeMeta($pending);
+        $chain = self::normalizeChain((string) ($meta['chain'] ?? 'aptos'));
+        if (!self::isEscrowConfiguredForChain($chain)) {
+            return ['success' => false, 'error' => 'Voucher escrow wallet is not configured for ' . $chain . '.'];
         }
 
-        $meta = $this->decodeMeta($pending);
         $recipientPhone = trim((string) ($meta['recipient_phone'] ?? ''));
         if ($recipientPhone === '') {
             return ['success' => false, 'error' => 'Voucher recipient phone is missing.'];
         }
 
+        if ($this->shouldUsePasskey($sender, $chain)) {
+            $label = $this->chainLabel($chain);
+
+            return [
+                'success' => false,
+                'error' => "This voucher must be funded from your {$label} passkey wallet. Type cancel and create the voucher again.",
+            ];
+        }
+
+        $senderCreds = $this->custodialSenderCreds($sender, $chain);
+        if ($senderCreds === null) {
+            return ['success' => false, 'error' => 'No custodial ' . $this->chainLabel($chain) . ' wallet on file to fund escrow.'];
+        }
+
+        $escrow = self::escrowAddressForChain($chain);
+        $amount = (string) ($pending['amount'] ?? '');
+        $currency = strtoupper((string) ($pending['currency'] ?? ''));
         $transfer = $this->executeTransfer(
-            (string) ($sender['aptos_address'] ?? ''),
-            (string) ($sender['encrypted_private_key'] ?? ''),
-            $this->escrowAddress(),
-            (string) ($pending['amount'] ?? ''),
-            (string) ($pending['currency'] ?? '')
+            $chain,
+            $senderCreds['address'],
+            $senderCreds['key'],
+            $escrow,
+            $amount,
+            $currency
         );
         if (empty($transfer['success'])) {
             return ['success' => false, 'error' => (string) ($transfer['error'] ?? 'Escrow funding failed.')];
         }
 
         $hash = (string) ($transfer['tx_hash'] ?? '');
-        $explorerUrl = $this->aptosClient->explorerUrlForTransaction($transfer, $hash);
-        $token = bin2hex(random_bytes(32));
-        $voucherId = bin2hex(random_bytes(16));
-        $expiresAt = date('Y-m-d H:i:s', time() + (48 * 3600));
-        $currency = strtoupper((string) ($pending['currency'] ?? ''));
-        $amount = (string) ($pending['amount'] ?? '');
-        $createdBy = (string) ($pending['user_phone'] ?? '');
+        $explorerUrl = $this->explorerUrl($chain, $transfer, $hash);
 
-        $stmt = $this->db->prepare("
-            INSERT INTO vouchers
-                (id, token, created_by, creator_address, amount, currency, recipient_phone,
-                 funding_pending_id, escrow_address, status, escrow_funding_tx_hash,
-                 funded_at, expires_at, created_at)
-            VALUES
-                (:id, :token, :created_by, :creator_address, :amount, :currency, :recipient_phone,
-                 :funding_pending_id, :escrow_address, 'escrowed', :escrow_funding_tx_hash,
-                 NOW(), :expires_at, NOW())
-        ");
-        $stmt->execute([
-            'id' => $voucherId,
-            'token' => $token,
-            'created_by' => $createdBy,
-            'creator_address' => (string) ($sender['aptos_address'] ?? ''),
-            'amount' => $amount,
-            'currency' => $currency,
-            'recipient_phone' => $recipientPhone,
-            'funding_pending_id' => (string) ($pending['id'] ?? ''),
-            'escrow_address' => $this->escrowAddress(),
-            'escrow_funding_tx_hash' => $hash,
-            'expires_at' => $expiresAt,
-        ]);
-
-        $this->recordTransaction([
-            'user_phone' => $createdBy,
-            'direction' => 'out',
-            'amount' => $amount,
-            'currency' => $currency,
-            'status' => 'confirmed',
-            'aptos_address' => (string) ($sender['aptos_address'] ?? ''),
-            'counterparty' => $this->escrowAddress(),
-            'tx_hash' => $hash,
-            'explorer_url' => $explorerUrl,
-        ]);
-
-        $voucherUrl = $this->buildVoucherUrl($token, $recipientPhone);
-        $this->whatsapp->sendMessage(
-            $createdBy,
-            "🎟️ *Voucher funded and locked in escrow*\n\n" .
-            "Recipient: *{$recipientPhone}*\n" .
-            "Amount: *{$amount} {$currency}*\n\n" .
-            "👇 *Forward this link to them:*\n{$voucherUrl}\n\n" .
-            "If it is not claimed within *48 hours*, Sendra will return it to your wallet automatically."
+        return $this->persistEscrowedVoucher(
+            $sender,
+            $pending,
+            $chain,
+            $senderCreds['address'],
+            $escrow,
+            $hash,
+            $explorerUrl
         );
-
-        return [
-            'success' => true,
-            'voucher_id' => $voucherId,
-            'tx_hash' => $hash,
-            'explorer_url' => $explorerUrl,
-        ];
     }
 
     /**
-     * Claim one specific escrowed voucher or all escrowed vouchers for a user.
-     *
+     * @param array<string, mixed> $sender
+     * @param array<string, mixed> $pending
+     * @return array{success: bool, voucher_id?: string, tx_hash?: string, explorer_url?: string, error?: string}
+     */
+    public function recordEscrowFundingAfterPasskeyTransfer(array $sender, array $pending, string $hash): array
+    {
+        $meta = $this->decodeMeta($pending);
+        $chain = self::normalizeChain((string) ($meta['chain'] ?? 'aptos'));
+        if (!self::isEscrowConfiguredForChain($chain)) {
+            return ['success' => false, 'error' => 'Voucher escrow wallet is not configured for ' . $chain . '.'];
+        }
+
+        $recipientPhone = trim((string) ($meta['recipient_phone'] ?? ''));
+        if ($recipientPhone === '') {
+            return ['success' => false, 'error' => 'Voucher recipient phone is missing.'];
+        }
+        $hash = trim($hash);
+        if ($hash === '') {
+            return ['success' => false, 'error' => 'Missing escrow funding tx hash.'];
+        }
+
+        $creatorAddress = $this->activeSenderAddress($sender, $chain);
+        if ($creatorAddress === '') {
+            return ['success' => false, 'error' => 'Missing sender ' . $this->chainLabel($chain) . ' address.'];
+        }
+
+        $escrow = self::escrowAddressForChain($chain);
+        $explorerUrl = $this->explorerUrl($chain, ['success' => true], $hash);
+
+        return $this->persistEscrowedVoucher(
+            $sender,
+            $pending,
+            $chain,
+            $creatorAddress,
+            $escrow,
+            $hash,
+            $explorerUrl
+        );
+    }
+
+    /**
      * @param array<string, mixed> $recipientUser
      * @return array{success: bool, claimed_count: int, failed_count: int, message?: string}
      */
     public function claimEscrowedForUser(array $recipientUser, ?string $token = null): array
     {
         $phone = trim((string) ($recipientUser['phone_number'] ?? ''));
-        $recipientAddress = trim((string) ($recipientUser['aptos_address'] ?? ''));
-        if ($phone === '' || $recipientAddress === '') {
+        if ($phone === '') {
             return ['success' => false, 'claimed_count' => 0, 'failed_count' => 0, 'message' => 'Recipient account is incomplete.'];
         }
 
@@ -192,6 +252,24 @@ final class SendraVoucherService
                 continue;
             }
 
+            $fresh = $this->userModel->findByPhone($phone);
+            $recipientUser = is_array($fresh) ? $fresh : $recipientUser;
+            $ensured = $this->ensureRecipientChainWallet($recipientUser, self::normalizeChain((string) ($locked['chain'] ?? 'aptos')));
+            if (empty($ensured['success']) || !is_array($ensured['user'] ?? null)) {
+                $failed++;
+                $this->restoreVoucherStatus((string) $locked['id'], 'escrowed');
+                if ($token !== null && $token !== '') {
+                    return [
+                        'success' => false,
+                        'claimed_count' => $claimed,
+                        'failed_count' => $failed,
+                        'message' => (string) ($ensured['error'] ?? 'Could not prepare recipient wallet.'),
+                    ];
+                }
+                continue;
+            }
+            $recipientUser = $ensured['user'];
+
             $release = $this->releaseLockedVoucher($locked, $recipientUser);
             if (!empty($release['success'])) {
                 $claimed++;
@@ -222,8 +300,6 @@ final class SendraVoucherService
     }
 
     /**
-     * Refund escrowed vouchers that have expired.
-     *
      * @return array{success: bool, scanned: int, refunded: int, failed: int}
      */
     public function refundExpired(int $limit = 100): array
@@ -250,9 +326,17 @@ final class SendraVoucherService
                 continue;
             }
 
+            $chain = self::normalizeChain((string) ($locked['chain'] ?? 'aptos'));
+            if (!self::isEscrowConfiguredForChain($chain)) {
+                $failed++;
+                $this->restoreVoucherStatus((string) $locked['id'], 'escrowed');
+                error_log('voucher refund skipped: escrow not configured for ' . $chain . ' voucher ' . (string) $locked['id']);
+                continue;
+            }
+
             $senderPhone = trim((string) ($locked['created_by'] ?? ''));
             $sender = $senderPhone !== '' ? $this->userModel->findByPhone($senderPhone) : false;
-            $senderAddress = trim((string) ($sender['aptos_address'] ?? ''));
+            $senderAddress = is_array($sender) ? $this->activeSenderAddress($sender, $chain) : '';
             if ($sender === false || $senderAddress === '') {
                 $failed++;
                 $this->restoreVoucherStatus((string) $locked['id'], 'escrowed');
@@ -261,8 +345,9 @@ final class SendraVoucherService
             }
 
             $refund = $this->executeTransfer(
-                $this->escrowAddress(),
-                $this->escrowEncryptedPrivateKey(),
+                $chain,
+                self::escrowAddressForChain($chain),
+                self::escrowKeyForChain($chain),
                 $senderAddress,
                 (string) ($locked['amount'] ?? ''),
                 (string) ($locked['currency'] ?? '')
@@ -275,7 +360,7 @@ final class SendraVoucherService
             }
 
             $hash = (string) ($refund['tx_hash'] ?? '');
-            $explorerUrl = $this->aptosClient->explorerUrlForTransaction($refund, $hash);
+            $explorerUrl = $this->explorerUrl($chain, $refund, $hash);
             $update = $this->db->prepare("
                 UPDATE vouchers
                 SET status = 'refunded',
@@ -295,7 +380,7 @@ final class SendraVoucherService
                 'currency' => strtoupper((string) ($locked['currency'] ?? '')),
                 'status' => 'confirmed',
                 'aptos_address' => $senderAddress,
-                'counterparty' => $this->escrowAddress(),
+                'counterparty' => self::escrowAddressForChain($chain),
                 'tx_hash' => $hash,
                 'explorer_url' => $explorerUrl,
             ]);
@@ -303,7 +388,7 @@ final class SendraVoucherService
             $this->whatsapp->sendMessage(
                 $senderPhone,
                 "↩️ *Voucher refunded*\n\n" .
-                "Your voucher for *" . (string) ($locked['amount'] ?? '') . ' ' . strtoupper((string) ($locked['currency'] ?? '')) . "* " .
+                "Your " . $this->chainLabel($chain) . " voucher for *" . (string) ($locked['amount'] ?? '') . ' ' . strtoupper((string) ($locked['currency'] ?? '')) . "* " .
                 'to *' . (string) ($locked['recipient_phone'] ?? '') . "* was not claimed within 48 hours, so the funds have been returned to your wallet."
             );
 
@@ -319,23 +404,107 @@ final class SendraVoucherService
     }
 
     /**
+     * @param array<string, mixed> $sender
+     * @param array<string, mixed> $pending
+     * @return array{success: bool, voucher_id?: string, tx_hash?: string, explorer_url?: string, error?: string}
+     */
+    private function persistEscrowedVoucher(
+        array $sender,
+        array $pending,
+        string $chain,
+        string $creatorAddress,
+        string $escrow,
+        string $hash,
+        string $explorerUrl
+    ): array {
+        $meta = $this->decodeMeta($pending);
+        $token = bin2hex(random_bytes(32));
+        $voucherId = bin2hex(random_bytes(16));
+        $expiresAt = date('Y-m-d H:i:s', time() + (48 * 3600));
+        $currency = strtoupper((string) ($pending['currency'] ?? ''));
+        $amount = (string) ($pending['amount'] ?? '');
+        $createdBy = (string) ($pending['user_phone'] ?? '');
+        $recipientPhone = trim((string) ($meta['recipient_phone'] ?? ''));
+
+        $stmt = $this->db->prepare("
+            INSERT INTO vouchers
+                (id, token, created_by, creator_address, amount, currency, chain, recipient_phone,
+                 funding_pending_id, escrow_address, status, escrow_funding_tx_hash,
+                 funded_at, expires_at, created_at)
+            VALUES
+                (:id, :token, :created_by, :creator_address, :amount, :currency, :chain, :recipient_phone,
+                 :funding_pending_id, :escrow_address, 'escrowed', :escrow_funding_tx_hash,
+                 NOW(), :expires_at, NOW())
+        ");
+        $stmt->execute([
+            'id' => $voucherId,
+            'token' => $token,
+            'created_by' => $createdBy,
+            'creator_address' => $creatorAddress,
+            'amount' => $amount,
+            'currency' => $currency,
+            'chain' => $chain,
+            'recipient_phone' => $recipientPhone,
+            'funding_pending_id' => (string) ($pending['id'] ?? ''),
+            'escrow_address' => $escrow,
+            'escrow_funding_tx_hash' => $hash,
+            'expires_at' => $expiresAt,
+        ]);
+
+        $this->recordTransaction([
+            'user_phone' => $createdBy,
+            'direction' => 'out',
+            'amount' => $amount,
+            'currency' => $currency,
+            'status' => 'confirmed',
+            'aptos_address' => $creatorAddress,
+            'counterparty' => $escrow,
+            'tx_hash' => $hash,
+            'explorer_url' => $explorerUrl,
+        ]);
+
+        $voucherUrl = $this->buildVoucherUrl($token, $recipientPhone);
+        $this->whatsapp->sendMessage(
+            $createdBy,
+            "🎟️ *Voucher funded and locked in escrow* (" . $this->chainLabel($chain) . ")\n\n" .
+            "Recipient: *{$recipientPhone}*\n" .
+            "Amount: *{$amount} {$currency}*\n\n" .
+            "👇 *Forward this link to them:*\n{$voucherUrl}\n\n" .
+            "If it is not claimed within *48 hours*, Sendra will return it to your wallet automatically."
+        );
+
+        return [
+            'success' => true,
+            'voucher_id' => $voucherId,
+            'tx_hash' => $hash,
+            'explorer_url' => $explorerUrl,
+        ];
+    }
+
+    /**
      * @param array<string, mixed> $voucher
      * @param array<string, mixed> $recipientUser
      * @return array{success: bool, tx_hash?: string, explorer_url?: string, error?: string}
      */
     private function releaseLockedVoucher(array $voucher, array $recipientUser): array
     {
+        $chain = self::normalizeChain((string) ($voucher['chain'] ?? 'aptos'));
+        if (!self::isEscrowConfiguredForChain($chain)) {
+            return ['success' => false, 'error' => 'Escrow not configured for ' . $chain . '.'];
+        }
+
         $senderPhone = trim((string) ($voucher['created_by'] ?? ''));
         $sender = $senderPhone !== '' ? $this->userModel->findByPhone($senderPhone) : false;
-        $senderAddress = trim((string) ($sender['aptos_address'] ?? ''));
-        $recipientAddress = trim((string) ($recipientUser['aptos_address'] ?? ''));
+        $senderAddress = is_array($sender) ? $this->activeSenderAddress($sender, $chain) : '';
+        $recipientAddress = $this->activeSenderAddress($recipientUser, $chain);
         if ($recipientAddress === '') {
             return ['success' => false, 'error' => 'Recipient wallet address missing.'];
         }
 
         $transfer = $this->executeTransfer(
-            $this->escrowAddress(),
-            $this->escrowEncryptedPrivateKey(),
+            $chain,
+            self::escrowAddressForChain($chain),
+            self::escrowKeyForChain($chain),
             $recipientAddress,
             (string) ($voucher['amount'] ?? ''),
             (string) ($voucher['currency'] ?? '')
@@ -345,7 +514,7 @@ final class SendraVoucherService
         }
 
         $hash = (string) ($transfer['tx_hash'] ?? '');
-        $explorerUrl = $this->aptosClient->explorerUrlForTransaction($transfer, $hash);
+        $explorerUrl = $this->explorerUrl($chain, $transfer, $hash);
         $update = $this->db->prepare("
             UPDATE vouchers
             SET status = 'claimed',
@@ -371,7 +540,7 @@ final class SendraVoucherService
             'currency' => strtoupper((string) ($voucher['currency'] ?? '')),
             'status' => 'confirmed',
             'aptos_address' => $recipientAddress,
-            'counterparty' => $senderAddress !== '' ? $senderAddress : $this->escrowAddress(),
+            'counterparty' => $senderAddress !== '' ? $senderAddress : self::escrowAddressForChain($chain),
             'tx_hash' => $hash,
             'explorer_url' => $explorerUrl,
         ]);
@@ -382,7 +551,7 @@ final class SendraVoucherService
             $this->whatsapp->sendMessage(
                 $senderPhone,
                 "✅ *Voucher claimed!*\n\n" .
-                "*{$recipientName}* received your *" . (string) ($voucher['amount'] ?? '') . ' ' . strtoupper((string) ($voucher['currency'] ?? '')) . "* voucher."
+                "*{$recipientName}* received your *" . (string) ($voucher['amount'] ?? '') . ' ' . strtoupper((string) ($voucher['currency'] ?? '')) . "* voucher (" . $this->chainLabel($chain) . ")."
             );
         }
 
@@ -390,12 +559,123 @@ final class SendraVoucherService
             (string) ($recipientUser['phone_number'] ?? ''),
             "🎉 *You received a voucher!*\n\n" .
             "*{$senderName}* sent you *" . (string) ($voucher['amount'] ?? '') . ' ' . strtoupper((string) ($voucher['currency'] ?? '')) . "* " .
-            "and it has been credited to your wallet.\n\n" .
+            "on " . $this->chainLabel($chain) . " and it has been credited to your wallet.\n\n" .
             "💰 Type *balance* to check your wallet.\n" .
             "📋 Type *history* to see your transactions."
         );
 
         return ['success' => true, 'tx_hash' => $hash, 'explorer_url' => $explorerUrl];
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     * @return array{success: bool, user?: array<string, mixed>, error?: string}
+     */
+    private function ensureRecipientChainWallet(array $user, string $chain): array
+    {
+        $phone = trim((string) ($user['phone_number'] ?? ''));
+        if ($phone === '') {
+            return ['success' => false, 'error' => 'Recipient phone missing.'];
+        }
+
+        if ($this->activeSenderAddress($user, $chain) !== '') {
+            return ['success' => true, 'user' => $user];
+        }
+
+        if ($chain === 'stellar') {
+            $out = (new StellarWalletService($this->userModel, $this->stellarClient))->provision($phone, $user);
+            if (empty($out['success'])) {
+                return ['success' => false, 'error' => (string) ($out['error'] ?? 'Could not create Stellar wallet.')];
+            }
+        } elseif ($chain === 'arc') {
+            $out = (new ArcWalletService($this->userModel, $this->arcClient))->provision($phone, $user);
+            if (empty($out['success'])) {
+                return ['success' => false, 'error' => (string) ($out['error'] ?? 'Could not create Arc wallet.')];
+            }
+        } else {
+            return ['success' => false, 'error' => 'Recipient Aptos wallet missing.'];
+        }
+
+        $fresh = $this->userModel->findByPhone($phone);
+
+        return is_array($fresh)
+            ? ['success' => true, 'user' => $fresh]
+            : ['success' => false, 'error' => 'Recipient account missing after wallet create.'];
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     */
+    private function shouldUsePasskey(array $user, string $chain): bool
+    {
+        return match ($chain) {
+            'stellar' => StellarPasskeyUrls::shouldUsePasskeyForStellar($user),
+            'arc' => ArcPasskeyUrls::shouldUsePasskeyForArc($user),
+            default => AptosPasskeyUrls::shouldUsePasskeyForAptos($user),
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     * @return array{address: string, key: string}|null
+     */
+    private function custodialSenderCreds(array $user, string $chain): ?array
+    {
+        return match ($chain) {
+            'stellar' => ($addr = (string) (StellarAddress::fromUser($user) ?? '')) !== ''
+                && ($key = (string) ($user['encrypted_stellar_private_key'] ?? '')) !== ''
+                ? ['address' => $addr, 'key' => $key]
+                : null,
+            'arc' => ($addr = (string) (ArcAddress::fromUser($user) ?? '')) !== ''
+                && ($key = (string) ($user['encrypted_arc_private_key'] ?? '')) !== ''
+                ? ['address' => $addr, 'key' => $key]
+                : null,
+            default => ($addr = (string) (AptosAddress::fromUser($user) ?? '')) !== ''
+                && ($key = (string) ($user['encrypted_private_key'] ?? '')) !== ''
+                ? ['address' => $addr, 'key' => $key]
+                : null,
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     */
+    private function activeSenderAddress(array $user, string $chain): string
+    {
+        return match ($chain) {
+            'stellar' => (string) (StellarAddress::activeFromUser($user) ?? ''),
+            'arc' => (string) (ArcAddress::activeFromUser($user) ?? ''),
+            default => (string) (AptosAddress::activeFromUser($user) ?? ''),
+        };
+    }
+
+    private function chainLabel(string $chain): string
+    {
+        return match ($chain) {
+            'stellar' => 'Stellar',
+            'arc' => 'Arc',
+            default => 'Aptos',
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $result
+     */
+    private function explorerUrl(string $chain, array $result, string $hash): string
+    {
+        $fromResult = (string) ($result['explorer_url'] ?? '');
+        if ($fromResult !== '') {
+            return $fromResult;
+        }
+        if ($hash === '') {
+            return '';
+        }
+
+        return match ($chain) {
+            'stellar' => 'https://stellar.expert/explorer/public/tx/' . $hash,
+            'arc' => 'https://explorer.arc.io/tx/' . $hash,
+            default => $this->aptosClient->explorerUrlForTransaction($result, $hash),
+        };
     }
 
     /**
@@ -447,8 +727,6 @@ final class SendraVoucherService
     }
 
     /**
-     * Atomically move a voucher from one state to another.
-     *
      * @return array<string, mixed>|null
      */
     private function lockVoucher(string $voucherId, string $expectedStatus, string $nextStatus): ?array
@@ -491,6 +769,7 @@ final class SendraVoucherService
      * @return array<string, mixed>
      */
     private function executeTransfer(
+        string $chain,
         string $senderAddress,
         string $encryptedPrivateKey,
         string $recipientAddress,
@@ -501,50 +780,54 @@ final class SendraVoucherService
             return ['success' => false, 'error' => 'Transfer payload is incomplete.'];
         }
 
+        $currency = strtoupper($currency);
+        $chain = self::normalizeChain($chain);
+
+        if ($chain === 'stellar') {
+            return $this->stellarClient->executeGasless([
+                'sender_address' => $senderAddress,
+                'encrypted_stellar_private_key' => $encryptedPrivateKey,
+                'recipient' => $recipientAddress,
+                'amount' => $amount,
+                'currency' => $currency,
+            ], 120);
+        }
+
+        if ($chain === 'arc') {
+            return $this->arcClient->execute([
+                'sender_address' => $senderAddress,
+                'encrypted_arc_private_key' => $encryptedPrivateKey,
+                'recipient' => $recipientAddress,
+                'amount' => $amount,
+                'currency' => 'USDC',
+            ], 120);
+        }
+
         return $this->aptosClient->executeGasless([
             'sender_address' => $senderAddress,
             'encrypted_private_key' => $encryptedPrivateKey,
             'recipient' => $recipientAddress,
             'amount' => $amount,
-            'currency' => strtoupper($currency),
+            'currency' => $currency,
         ], 150);
     }
 
     /**
-     * INSERT IGNORE mirrors the rest of Sendra transaction history.
-     *
      * @param array<string, mixed> $data
      */
     private function recordTransaction(array $data): void
     {
         try {
-            $explorer = (string) ($data['explorer_url'] ?? '');
-            $chain = \AptosV2\Support\ChainNetwork::resolve(
-                isset($data['chain']) ? (string) $data['chain'] : 'aptos',
-                $explorer
-            );
             $stmt = $this->db->prepare("
                 INSERT INTO transaction_history
-                    (id, user_phone, direction, amount, currency, chain, status,
+                    (id, user_phone, direction, amount, currency, status,
                      aptos_address, counterparty, tx_hash, explorer_url, created_at)
                 VALUES
-                    (:id, :user_phone, :direction, :amount, :currency, :chain, :status,
+                    (:id, :user_phone, :direction, :amount, :currency, :status,
                      :aptos_address, :counterparty, :tx_hash, :explorer_url, NOW())
                 ON DUPLICATE KEY UPDATE id = id
             ");
-            $stmt->execute([
-                'id' => bin2hex(random_bytes(16)),
-                'user_phone' => (string) ($data['user_phone'] ?? ''),
-                'direction' => (string) ($data['direction'] ?? 'out'),
-                'amount' => $data['amount'] ?? 0,
-                'currency' => (string) ($data['currency'] ?? 'USDC'),
-                'chain' => $chain,
-                'status' => (string) ($data['status'] ?? 'confirmed'),
-                'aptos_address' => (string) ($data['aptos_address'] ?? ''),
-                'counterparty' => (string) ($data['counterparty'] ?? ''),
-                'tx_hash' => (string) ($data['tx_hash'] ?? ''),
-                'explorer_url' => $explorer,
-            ]);
+            $stmt->execute(array_merge(['id' => bin2hex(random_bytes(16))], $data));
         } catch (\PDOException $e) {
             error_log('SendraVoucherService::recordTransaction: ' . $e->getMessage());
         }
@@ -558,15 +841,5 @@ final class SendraVoucherService
         );
 
         return PinConfirmTokenService::whatsappChatUrl() . '?text=' . rawurlencode($message);
-    }
-
-    private function escrowAddress(): string
-    {
-        return trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_ADDRESS'] ?? getenv('SENDRA_VOUCHER_ESCROW_ADDRESS') ?: ''));
-    }
-
-    private function escrowEncryptedPrivateKey(): string
-    {
-        return trim((string) ($_ENV['SENDRA_VOUCHER_ESCROW_ENCRYPTED_PRIVATE_KEY'] ?? getenv('SENDRA_VOUCHER_ESCROW_ENCRYPTED_PRIVATE_KEY') ?: ''));
     }
 }

@@ -8,10 +8,13 @@ use App\Models\User;
 use App\Services\WhatsAppService;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Persistence\TransactionHistoryRepository;
+use AptosV2\Support\AptosAddress;
+use AptosV2\Support\AptosPasskeyUrls;
 use AptosV2\Support\AptosServiceClient;
 
 /**
  * Panora wallet swap after web PIN has claimed the pending row.
+ * PIN path spends the custodial Aptos wallet; passkey-preferred users are redirected.
  */
 final class ClaimedSwapExecutionService
 {
@@ -27,7 +30,7 @@ final class ClaimedSwapExecutionService
     /**
      * @param array<string, mixed> $user
      * @param array<string, mixed> $pending
-     * @return array{success: bool, error?: string, tx_hash?: string}
+     * @return array{success: bool, error?: string, tx_hash?: string, awaiting_passkey?: bool}
      */
     public function execute(string $from, array $user, array $pending): array
     {
@@ -41,14 +44,33 @@ final class ClaimedSwapExecutionService
         $amountStr = (string) ($pending['amount'] ?? '');
         $pendingId = (string) ($pending['id'] ?? '');
 
+        if (AptosPasskeyUrls::shouldUsePasskeyForAptos($user)) {
+            $this->pendingTx->updateStatus($pendingId, 'cancelled');
+            $this->userModel->clearPendingTransaction($from);
+            $this->whatsapp->sendMessage(
+                $from,
+                "❌ Passkey swaps aren’t available yet.\n\nType *cancel*, then swap from your custodial Aptos balance or email support@usesendra.com."
+            );
+
+            return ['success' => false, 'error' => 'passkey_swap_unsupported'];
+        }
+
+        $senderAddress = (string) (AptosAddress::fromUser($user) ?? '');
+        $senderKey = (string) ($user['encrypted_private_key'] ?? '');
+        if ($senderAddress === '' || $senderKey === '') {
+            $this->whatsapp->sendMessage($from, '❌ No custodial Aptos wallet on file. Type *cancel* and try again.');
+
+            return ['success' => false, 'error' => 'missing_custodial_aptos'];
+        }
+
         $this->whatsapp->sendMessage(
             $from,
             "⏳ Swapping *{$amountStr} {$fromAsset}* → *{$toAsset}*…"
         );
 
         $result = $this->aptosClient->panoraSwap([
-            'sender_address' => $user['aptos_address'],
-            'encrypted_private_key' => $user['encrypted_private_key'],
+            'sender_address' => $senderAddress,
+            'encrypted_private_key' => $senderKey,
             'from_token_amount' => $amountStr,
             'direction' => $direction,
         ]);
@@ -104,9 +126,8 @@ final class ClaimedSwapExecutionService
             'direction' => 'out',
             'amount' => $amountStr,
             'currency' => $fromAsset,
-            'chain' => 'aptos',
             'status' => 'confirmed',
-            'aptos_address' => $user['aptos_address'],
+            'aptos_address' => $senderAddress,
             'counterparty' => 'panora_wallet_swap',
             'tx_hash' => $hash,
             'explorer_url' => $explorer,

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=432, initial-scale=1" />
-  <title>Sendra withdrawal receipt</title>
+  <title>Sendra sell receipt</title>
   <style>
     @font-face {
       font-family: 'Inter';
@@ -20,84 +20,87 @@
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       width: 432px;
-      min-height: 844px;
-      background: #fff;
+      min-height: 820px;
+      background-color: #f3f4f6;
+      background-image: url('{{noise_uri}}');
+      background-size: cover;
+      background-position: center;
+      background-repeat: no-repeat;
       font-family: 'Inter', system-ui, -apple-system, sans-serif;
-      color: #0f3e2e;
+      color: #121923;
       -webkit-font-smoothing: antialiased;
     }
-    .wrap { padding: 20px 20px 52px; }
+    .wrap { padding: 8px 28px 32px; }
     .logo-row {
       display: flex;
       align-items: center;
       justify-content: center;
-      margin-bottom: 16px;
+      margin-bottom: 20px;
     }
     .logo-img {
-      height: 36px;
+      height: 34px;
       width: auto;
       max-width: 100%;
       display: block;
       object-fit: contain;
     }
-    h1 {
-      text-align: center;
-      font-size: 20px;
-      font-weight: 700;
-      color: #0f3e2e;
-      margin-bottom: 18px;
-    }
-    .hero {
-      background: #0f3e2e;
-      border-radius: 14px;
-      padding: 32px 20px 28px;
-      text-align: center;
-      position: relative;
-      overflow: hidden;
-      margin-bottom: 40px;
-      isolation: isolate;
-      -webkit-backface-visibility: hidden;
-      backface-visibility: hidden;
-      transform: translateZ(0);
-    }
-    .section-after-hero {
-      margin-top: 4px;
-    }
-    .hero-pattern {
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      opacity: 0.14;
-      background-image:
-        radial-gradient(circle at 15% 25%, #fff 1.5px, transparent 1.5px),
-        radial-gradient(circle at 85% 75%, #fff 1.5px, transparent 1.5px);
-      background-size: 24px 24px;
-      border-radius: inherit;
-    }
+    .hero { text-align: center; margin-bottom: 28px; }
     .hero-label {
-      position: relative;
-      z-index: 1;
-      font-size: 12px;
-      color: #b8d4cb;
-      margin-bottom: 10px;
+      font-size: 14px;
+      font-weight: 400;
+      color: #8b93a1;
+      margin: 0 0 14px;
+      line-height: 1.2;
     }
     .hero-amount {
-      position: relative;
-      z-index: 1;
       font-size: 40px;
       font-weight: 700;
-      color: #fff;
+      color: #0f3e2e;
       line-height: 1.1;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.03em;
+      margin-bottom: 18px;
     }
-    .section {
-      margin-bottom: 8px;
-    }
-    .section-title {
+    .hero-sub {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
       font-size: 14px;
+      color: #4b5563;
+      font-weight: 500;
+    }
+    .hero-sub .usdc-img {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      display: block;
+    }
+    .usdc-fallback {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #2775ca;
+      flex-shrink: 0;
+      position: relative;
+    }
+    .usdc-fallback::after {
+      content: '';
+      position: absolute;
+      inset: 3px;
+      border-radius: 50%;
+      border: 2px solid #fff;
+    }
+    .rule {
+      border: none;
+      border-top: 1px solid #e5e7eb;
+      margin: 0 0 18px;
+    }
+    .section { margin-bottom: 4px; }
+    .section-title {
+      font-size: 13px;
       font-weight: 700;
       color: #121923;
-      margin-bottom: 16px;
+      margin: 4px 0 14px;
     }
     .row {
       display: flex;
@@ -106,58 +109,63 @@
       gap: 16px;
       margin-bottom: 14px;
       font-size: 13px;
-      line-height: 1.45;
-      min-height: 22px;
+      line-height: 1.4;
+      min-height: 20px;
     }
-    .row:last-child {
-      margin-bottom: 0;
-    }
+    .row:last-child { margin-bottom: 0; }
     .row .k {
-      color: #6e7686;
-      flex: 0 0 140px;
-      padding-top: 1px;
+      color: #8b93a1;
+      flex: 0 0 150px;
+      font-weight: 500;
     }
     .row .v {
       font-weight: 700;
-      color: #0f3e2e;
+      color: #121923;
       text-align: right;
       flex: 1;
       word-break: break-word;
     }
-    .row.crypto .v {
+    .type-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: #fce8dc;
+      color: #c45c28;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      line-height: 1.2;
+    }
+    .verify {
+      margin-top: 28px;
+      background: #ebecee;
+      border-radius: 14px;
+      padding: 14px 14px;
       display: flex;
       align-items: center;
-      justify-content: flex-end;
-      gap: 8px;
+      gap: 14px;
     }
-    .usdc {
-      width: 18px;
-      height: 18px;
-      border-radius: 50%;
-      background: #2775ca;
+    .verify img {
+      width: 128px;
+      height: 128px;
       flex-shrink: 0;
-      position: relative;
+      display: block;
+      border-radius: 4px;
+      background: #fff;
     }
-    .usdc::after {
-      content: '';
-      position: absolute;
-      inset: 3px;
-      border-radius: 50%;
-      border: 2px solid #fff;
-    }
-    .dots {
-      border: none;
-      border-top: 2px dotted #c4ccd4;
-      margin: 22px 0 24px;
-    }
-    .footer {
-      text-align: center;
-      margin-top: 40px;
-      font-size: 11px;
+    .verify-copy { flex: 1; min-width: 0; }
+    .verify-title {
+      font-size: 13px;
       font-weight: 700;
-      color: #0f3e2e;
-      line-height: 1.55;
-      letter-spacing: 0.03em;
+      color: #121923;
+      margin-bottom: 4px;
+    }
+    .verify-text {
+      font-size: 11px;
+      line-height: 1.4;
+      color: #6b7280;
+      font-weight: 500;
     }
   </style>
 </head>
@@ -166,49 +174,53 @@
     <div class="logo-row">
       <img class="logo-img" src="{{logo_uri}}" alt="Sendra" />
     </div>
-    <h1>Withdrawal receipt</h1>
 
     <div class="hero">
-      <div class="hero-pattern" aria-hidden="true"></div>
-      <div class="hero-label">You withdrew:</div>
+      <div class="hero-label">You withdrew</div>
       <div class="hero-amount">{{amount_ngn}}</div>
+      <div class="hero-sub">
+        From
+        {{crypto_icon_html}}
+        {{withdraw_amount}}
+      </div>
     </div>
 
-    <div class="section section-after-hero">
-      <div class="section-title">Transaction summary</div>
-      <div class="row crypto">
-        <span class="k">Amount (crypto):</span>
-        <span class="v"><span class="usdc" aria-hidden="true"></span>{{withdraw_amount}}</span>
-      </div>
+    <hr class="rule" />
+    <div class="section">
       <div class="row">
-        <span class="k">Conversion rate:</span>
-        <span class="v">{{conversion_rate}}</span>
+        <span class="k">Transaction type</span>
+        <span class="v"><span class="type-pill">✓ sell</span></span>
       </div>
-      {{transaction_fee_row}}
     </div>
-    <hr class="dots" />
 
+    <hr class="rule" />
     <div class="section">
-      <div class="section-title">Receiver's details</div>
-      <div class="row"><span class="k">Bank Name</span><span class="v">{{bank_name}}</span></div>
-      <div class="row"><span class="k">Account name:</span><span class="v">{{account_name}}</span></div>
-      <div class="row"><span class="k">Account number:</span><span class="v">{{account_number}}</span></div>
+      <div class="section-title">Transaction summary</div>
+      <div class="row"><span class="k">Rate</span><span class="v">{{conversion_rate}}</span></div>
+      <div class="row"><span class="k">Transaction fee</span><span class="v">{{transaction_fee}}</span></div>
     </div>
-    <hr class="dots" />
 
+    <hr class="rule" />
     <div class="section">
-      <div class="row"><span class="k">Sender:</span><span class="v">{{sender_name}}</span></div>
-      <div class="row"><span class="k">Reference:</span><span class="v">{{display_reference}}</span></div>
+      <div class="section-title">Sent to (withdrawal account)</div>
+      <div class="row"><span class="k">Bank</span><span class="v">{{bank_name}}</span></div>
+      <div class="row"><span class="k">Account name</span><span class="v">{{account_name}}</span></div>
+      <div class="row"><span class="k">Account number</span><span class="v">{{account_number}}</span></div>
+    </div>
+
+    <hr class="rule" />
+    <div class="section">
+      <div class="row"><span class="k">Reference</span><span class="v">{{display_reference}}</span></div>
+      <div class="row"><span class="k">Date</span><span class="v">{{completed_at}}</span></div>
       {{bank_remark_row}}
     </div>
-    <hr class="dots" />
 
-    <div class="section">
-      <div class="row"><span class="k">Date:</span><span class="v">{{completed_at}}</span></div>
-    </div>
-
-    <div class="footer">
-      THANK YOU FOR CHOOSING<br />SENDRA!!
+    <div class="verify">
+      <img src="{{qr_data_uri}}" alt="Verify receipt QR" />
+      <div class="verify-copy">
+        <div class="verify-title">Verify this receipt</div>
+        <div class="verify-text">Scan, or visit usesendra.com/verify to confirm the amount and status.</div>
+      </div>
     </div>
   </div>
 </body>

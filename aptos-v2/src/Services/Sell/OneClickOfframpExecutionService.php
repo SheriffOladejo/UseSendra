@@ -10,6 +10,8 @@ use App\Services\SendraOneClickService;
 use App\Services\WhatsAppService;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Persistence\TransactionHistoryRepository;
+use AptosV2\Support\AptosAddress;
+use AptosV2\Support\AptosPasskeyUrls;
 use AptosV2\Support\AptosServiceClient;
 
 /**
@@ -28,6 +30,123 @@ final class OneClickOfframpExecutionService
     }
 
     /**
+     * Create Centiiv + 1Click deposit for passkey confirm (no PIN). Idempotent.
+     *
+     * @param array<string, mixed> $user
+     * @param array<string, mixed> $pending
+     * @return array{success: bool, payin?: string, sender?: string, deposit_memo?: ?string, correlation_id?: ?string, error?: string}
+     */
+    public function prepareForPasskey(string $from, array $user, array $pending): array
+    {
+        $pendingId = (string) ($pending['id'] ?? '');
+        $meta = $this->pendingTx->decodeMeta($pending);
+        $sender = (string) (AptosAddress::activeFromUser($user) ?? '');
+
+        $existingDeposit = trim((string) ($meta['oneclick_deposit_address'] ?? ''));
+        if ($existingDeposit === '') {
+            $existingDeposit = trim((string) ($pending['recipient_address'] ?? ''));
+        }
+        if (!empty($meta['oneclick_correlation_id'])
+            && empty($meta['centiiv_order_deferred'])
+            && $existingDeposit !== ''
+            && $existingDeposit !== $sender
+        ) {
+            return [
+                'success' => true,
+                'payin' => $existingDeposit,
+                'sender' => $sender,
+                'deposit_memo' => isset($meta['oneclick_deposit_memo']) && is_string($meta['oneclick_deposit_memo'])
+                    ? $meta['oneclick_deposit_memo'] : null,
+                'correlation_id' => (string) ($meta['oneclick_correlation_id'] ?? ''),
+            ];
+        }
+
+        $agg = new SendraCentiivRampService();
+        $setup = $this->setup->setupAfterPin($from, $user, $pending, $agg);
+        if (!$setup['success']) {
+            return [
+                'success' => false,
+                'error' => (string) ($setup['user_message'] ?? 'Could not open payout order.'),
+            ];
+        }
+
+        $deposit = (string) ($setup['deposit_address'] ?? '');
+        if ($deposit === '') {
+            return ['success' => false, 'error' => 'Payout partner did not return an Aptos deposit address.'];
+        }
+
+        if ($pendingId !== '') {
+            $patch = is_array($setup['meta_patch'] ?? null) ? $setup['meta_patch'] : [];
+            $patch['oneclick_deposit_address'] = $deposit;
+            $patch['needs_aptos_passkey_sign'] = true;
+            $patch['aptos_passkey_sign_kind'] = 'offramp';
+            $patch['aptos_sender_address'] = $sender;
+            $this->pendingTx->mergeMeta($pendingId, $patch);
+            $this->pendingTx->updateRecipient($pendingId, $deposit);
+        }
+
+        return [
+            'success' => true,
+            'payin' => $deposit,
+            'sender' => $sender,
+            'deposit_memo' => isset($setup['deposit_memo']) && is_string($setup['deposit_memo'])
+                ? $setup['deposit_memo'] : null,
+            'correlation_id' => isset($setup['correlation_id']) ? (string) $setup['correlation_id'] : null,
+        ];
+    }
+
+    /**
+     * After passkey signed the Aptos → 1Click deposit transfer: submit deposit + mark pending.
+     *
+     * @param array<string, mixed> $user
+     * @param array<string, mixed> $pending
+     * @return array{success: bool, error?: string}
+     */
+    public function completePasskeyDeposit(string $from, array $user, array $pending, string $hash): array
+    {
+        $pendingId = (string) ($pending['id'] ?? '');
+        $meta = $this->pendingTx->decodeMeta($pending);
+        $deposit = trim((string) ($meta['oneclick_deposit_address'] ?? $pending['recipient_address'] ?? ''));
+        $depositMemo = isset($meta['oneclick_deposit_memo']) && is_string($meta['oneclick_deposit_memo']) && $meta['oneclick_deposit_memo'] !== ''
+            ? $meta['oneclick_deposit_memo'] : null;
+        $sender = (string) (AptosAddress::passkeyFromUser($user) ?? '');
+
+        if ($pendingId !== '') {
+            $this->pendingTx->updateStatus($pendingId, 'confirmed', $hash);
+            $this->pendingTx->mergeMeta($pendingId, [
+                'aptos_passkey_signed' => true,
+                'aptos_funding_tx_hash' => $hash,
+                'need_oneclick_poll' => true,
+            ]);
+        }
+
+        $explorerUrl = 'https://explorer.aptoslabs.com/txn/' . $hash;
+        $this->txHistory->record([
+            'user_phone' => $from,
+            'direction' => 'out',
+            'amount' => $pending['amount'],
+            'currency' => $pending['currency'],
+            'status' => 'confirmed',
+            'aptos_address' => $sender,
+            'counterparty' => $deposit,
+            'tx_hash' => $hash,
+            'explorer_url' => $explorerUrl,
+        ]);
+
+        if ($deposit !== '') {
+            $oneClick = new SendraOneClickService();
+            $submit = $oneClick->submitDeposit($deposit, $hash, $depositMemo);
+            if (empty($submit['success'])) {
+                error_log('1Click deposit/submit (v2 passkey, non-fatal): ' . ($submit['error'] ?? '') . ' ' . json_encode($submit['data'] ?? null));
+            }
+        }
+
+        $this->userModel->clearPendingTransaction($from);
+
+        return ['success' => true];
+    }
+
+    /**
      * @param array<string, mixed> $user
      * @param array<string, mixed> $pending
      * @return array{success: bool, error?: string}
@@ -40,7 +159,7 @@ final class OneClickOfframpExecutionService
             'amount' => (string) ($pending['amount'] ?? ''),
             'currency' => (string) ($pending['currency'] ?? ''),
             'oneclick_deposit_aptos' => (string) ($pending['recipient_address'] ?? ''),
-            'sender_aptos' => (string) ($user['aptos_address'] ?? ''),
+            'sender_aptos' => (string) (AptosAddress::activeFromUser($user) ?? ''),
         ]);
 
         $meta = $this->pendingTx->decodeMeta($pending);
@@ -75,9 +194,49 @@ final class OneClickOfframpExecutionService
             $this->pendingTx->updateRecipient($pendingId, (string) $setup['deposit_address']);
         }
 
+        // Preferred passkey users should not hit PIN execute; safety net only.
+        if (AptosPasskeyUrls::shouldUsePasskeyForAptos($user)) {
+            if ($pendingId !== '') {
+                $this->pendingTx->mergeMeta($pendingId, [
+                    'oneclick_deposit_address' => (string) ($setup['deposit_address'] ?? $pending['recipient_address'] ?? ''),
+                    'needs_aptos_passkey_sign' => true,
+                    'aptos_passkey_sign_kind' => 'offramp',
+                    'aptos_sender_address' => (string) (AptosAddress::passkeyFromUser($user) ?? ''),
+                ]);
+            }
+            $this->userModel->setPendingTransaction($from, $pendingId);
+            $url = AptosPasskeyUrls::buildConfirmUrl(
+                $pendingId,
+                $from,
+                strtotime((string) ($pending['expires_at'] ?? '')) ?: (time() + 300)
+            );
+            $asset = strtoupper((string) ($pending['currency'] ?? 'USDC'));
+            $this->whatsapp->sendCTAUrlButton(
+                $from,
+                "✅ Payout order ready.\n\n"
+                . "Debit *{$pending['amount']} {$asset}* from your Aptos passkey wallet to finish cash-out.\n\n",
+                'Authenticate',
+                $url
+            );
+
+            return ['success' => true, 'awaiting_passkey' => true];
+        }
+
+        $custodialSender = (string) (AptosAddress::fromUser($user) ?? '');
+        $custodialKey = (string) ($user['encrypted_private_key'] ?? '');
+        if ($custodialSender === '' || $custodialKey === '') {
+            if ($pendingId !== '') {
+                $this->pendingTx->updateStatus($pendingId, 'failed');
+            }
+            $this->userModel->clearPendingTransaction($from);
+            $this->whatsapp->sendMessage($from, '❌ No custodial Aptos wallet on file. Type *sell* to try again.');
+
+            return ['success' => false, 'error' => 'missing_custodial_aptos'];
+        }
+
         $result = $this->executeGaslessWithRetry($from, $pendingId, [
-            'sender_address' => $user['aptos_address'],
-            'encrypted_private_key' => $user['encrypted_private_key'],
+            'sender_address' => $custodialSender,
+            'encrypted_private_key' => $custodialKey,
             'recipient' => $pending['recipient_address'],
             'amount' => $pending['amount'],
             'currency' => $pending['currency'],
@@ -163,9 +322,8 @@ final class OneClickOfframpExecutionService
             'direction' => 'out',
             'amount' => $pending['amount'],
             'currency' => $pending['currency'],
-            'chain' => 'aptos',
             'status' => 'confirmed',
-            'aptos_address' => $user['aptos_address'],
+            'aptos_address' => $custodialSender,
             'counterparty' => $pending['recipient_address'],
             'tx_hash' => $hash,
             'explorer_url' => $explorerUrl,

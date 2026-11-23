@@ -77,6 +77,7 @@ final class SendraIndexerDepositNotifyService
             $stmt = $db->prepare(
                 'SELECT username FROM users
                  WHERE LOWER(aptos_address) = LOWER(:addr)
+                    OR LOWER(aptos_passkey_address) = LOWER(:addr)
                  LIMIT 1'
             );
             $stmt->execute(['addr' => $normalized]);
@@ -509,10 +510,18 @@ final class SendraIndexerDepositNotifyService
 
         unset($walletAddress);
 
+        // Queue first so a cold 23h-window block still delivers on next inbound.
+        $notices = new \AptosV2\Support\PendingWhatsAppNoticeService($db);
+        $noticeId = $phone !== '' ? $notices->queue($phone, $message) : 0;
+
         if ($explorerUrl !== '' && method_exists($wa, 'sendCTAUrlButton')) {
             $result = $wa->sendCTAUrlButton($phone, $message, 'View in Explorer', $explorerUrl);
         } else {
             $result = $wa->sendMessage($phone, $message);
+        }
+
+        if ($noticeId > 0) {
+            $notices->recordAttempt($noticeId, is_array($result) ? $result : null);
         }
 
         return [

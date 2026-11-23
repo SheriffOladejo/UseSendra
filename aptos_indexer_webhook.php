@@ -50,12 +50,26 @@ function getSendraWalletAddresses() {
     if (!$pdo) {
         return [];
     }
-    $stmt = $pdo->query(
-        "SELECT aptos_address FROM users WHERE aptos_address IS NOT NULL AND aptos_address != ''"
-    );
-    $rows = $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
+    $addrs = [];
+    try {
+        $stmt = $pdo->query(
+            "SELECT aptos_address AS addr FROM users WHERE aptos_address IS NOT NULL AND aptos_address != ''
+             UNION
+             SELECT aptos_passkey_address AS addr FROM users WHERE aptos_passkey_address IS NOT NULL AND aptos_passkey_address != ''"
+        );
+        $rows = $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
+        if (is_array($rows)) {
+            $addrs = $rows;
+        }
+    } catch (Throwable $e) {
+        $stmt = $pdo->query(
+            "SELECT aptos_address FROM users WHERE aptos_address IS NOT NULL AND aptos_address != ''"
+        );
+        $rows = $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
+        $addrs = is_array($rows) ? $rows : [];
+    }
 
-    return is_array($rows) ? $rows : [];
+    return array_values(array_unique(array_filter($addrs, static fn ($a) => is_string($a) && $a !== '')));
 }
 
 /** Wallets with open/recent buy — small set for Nodit lookback (avoids GraphQL time limits). */
@@ -67,14 +81,32 @@ function getOnrampLookbackWalletAddresses(): array
     }
 
     $addrs = [];
-    $stmt = $pdo->query(
-        "SELECT DISTINCT u.aptos_address
-         FROM pending_transactions p
-         INNER JOIN users u ON u.phone_number = p.user_phone
-         WHERE p.tx_type IN ('onramp_oneclick_centiiv', 'onramp_daya_aptos')
-           AND p.created_at > DATE_SUB(NOW(), INTERVAL 48 HOUR)
-           AND u.aptos_address IS NOT NULL AND u.aptos_address != ''"
-    );
+    try {
+        $stmt = $pdo->query(
+            "SELECT DISTINCT addr FROM (
+                SELECT CASE
+                    WHEN LOWER(TRIM(COALESCE(u.preferred_aptos_wallet, 'custodial'))) = 'passkey'
+                         AND u.aptos_passkey_address IS NOT NULL AND u.aptos_passkey_address != ''
+                    THEN u.aptos_passkey_address
+                    ELSE u.aptos_address
+                END AS addr
+                FROM pending_transactions p
+                INNER JOIN users u ON u.phone_number = p.user_phone
+                WHERE p.tx_type IN ('onramp_oneclick_centiiv', 'onramp_daya_aptos')
+                  AND p.created_at > DATE_SUB(NOW(), INTERVAL 48 HOUR)
+             ) t
+             WHERE addr IS NOT NULL AND addr != ''"
+        );
+    } catch (Throwable $e) {
+        $stmt = $pdo->query(
+            "SELECT DISTINCT u.aptos_address
+             FROM pending_transactions p
+             INNER JOIN users u ON u.phone_number = p.user_phone
+             WHERE p.tx_type IN ('onramp_oneclick_centiiv', 'onramp_daya_aptos')
+               AND p.created_at > DATE_SUB(NOW(), INTERVAL 48 HOUR)
+               AND u.aptos_address IS NOT NULL AND u.aptos_address != ''"
+        );
+    }
     if ($stmt) {
         foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $a) {
             if (is_string($a) && $a !== '') {
@@ -493,18 +525,32 @@ function getUserByAddress($address) {
     
     $normalizedAddress = normalizeAddress($address);
     
-    // Try exact match
+    try {
+        $stmt = $pdo->prepare(
+            "SELECT * FROM users
+             WHERE LOWER(aptos_address) = LOWER(:address)
+                OR LOWER(aptos_passkey_address) = LOWER(:address)
+             LIMIT 1"
+        );
+        $stmt->execute(['address' => $normalizedAddress]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($user) {
+            return $user;
+        }
+    } catch (Throwable $e) {
+        // Fall through to custodial-only lookup.
+    }
+
     $stmt = $pdo->prepare("SELECT * FROM users WHERE aptos_address = :address LIMIT 1");
     $stmt->execute(['address' => $normalizedAddress]);
     $user = $stmt->fetch(PDO::FETCH_ASSOC);
-    
-    // If no exact match, try case-insensitive
+
     if (!$user) {
         $stmt = $pdo->prepare("SELECT * FROM users WHERE LOWER(aptos_address) = LOWER(:address) LIMIT 1");
         $stmt->execute(['address' => $normalizedAddress]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
     }
-    
+
     return $user;
 }
 

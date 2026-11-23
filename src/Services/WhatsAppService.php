@@ -7,6 +7,9 @@ class WhatsAppService
     private $accessToken;
     private $phoneNumberId;
 
+    /** Explicit opt-in for paid template / rare ops that must leave the 23h window. */
+    private bool $allowOutsideMessagingWindow = false;
+
     public function __construct($accessToken, $phoneNumberId)
     {
         $this->accessToken = $accessToken;
@@ -19,6 +22,17 @@ class WhatsAppService
     }
 
     /**
+     * Opt into sending outside the 23h inbound window (templates / logistics pings only).
+     * Default is hard-block so debug/receipt resends cannot message cold numbers.
+     */
+    public function allowOutsideMessagingWindow(bool $allow = true): self
+    {
+        $this->allowOutsideMessagingWindow = $allow;
+
+        return $this;
+    }
+
+    /**
      * Send text message
      */
     public function sendMessage($to, $message)
@@ -28,7 +42,28 @@ class WhatsAppService
         $payload = json_encode([
             "messaging_product" => "whatsapp",
             "to" => $to,
+            "type" => "text",
             "text" => ["body" => $message]
+        ]);
+
+        return $this->makeRequest($url, $payload);
+    }
+
+    /**
+     * Send a text message with WhatsApp link preview (YouTube cards, etc.).
+     */
+    public function sendMessageWithLinkPreview($to, $message)
+    {
+        $url = "https://graph.facebook.com/v20.0/{$this->phoneNumberId}/messages";
+
+        $payload = json_encode([
+            "messaging_product" => "whatsapp",
+            "to" => $to,
+            "type" => "text",
+            "text" => [
+                "preview_url" => true,
+                "body" => $message,
+            ],
         ]);
 
         return $this->makeRequest($url, $payload);
@@ -398,6 +433,11 @@ class WhatsAppService
      */
     public function sendTemplate($to, $templateName, $parameters = [], $languageCode = 'en')
         {
+            $blocked = $this->blockedOutsideMessagingWindow((string) $to, 'template:' . (string) $templateName);
+            if ($blocked !== null) {
+                return $blocked['response'];
+            }
+
             $url = "https://graph.facebook.com/v21.0/{$this->phoneNumberId}/messages";
     
             $components = [];
@@ -489,10 +529,80 @@ class WhatsAppService
     }
 
     /**
+     * Hard stop: never hit Graph for session messages outside the 23h inbound window
+     * unless allowOutsideMessagingWindow(true) was set on this instance.
+     *
+     * @return array{success:bool,status_code:int,response:mixed,blocked?:bool}|null
+     */
+    private function blockedOutsideMessagingWindow(string $to, string $kind)
+    {
+        $enforce = $_ENV['WHATSAPP_ENFORCE_INBOUND_WINDOW'] ?? getenv('WHATSAPP_ENFORCE_INBOUND_WINDOW');
+        if ($enforce === false || $enforce === null || $enforce === '') {
+            $enforce = '1';
+        }
+        if (!in_array(strtolower((string) $enforce), ['1', 'true', 'yes', 'on'], true)) {
+            return null;
+        }
+
+        if ($this->allowOutsideMessagingWindow) {
+            return null;
+        }
+
+        $to = WhatsAppMessagingWindow::normalizePhone($to);
+        if ($to === '') {
+            return null;
+        }
+
+        $db = WhatsAppMessagingWindow::pdoForPhoneNumberId((string) $this->phoneNumberId);
+        if ($db === null) {
+            error_log("WA_WINDOW_BLOCK_FAILSAFE kind={$kind} to={$to} reason=no_db");
+            return [
+                'success' => false,
+                'status_code' => 0,
+                'blocked' => true,
+                'response' => [
+                    'error' => [
+                        'code' => 'outside_messaging_window',
+                        'message' => 'Blocked: could not verify WhatsApp inbound window',
+                    ],
+                ],
+            ];
+        }
+
+        if (WhatsAppMessagingWindow::canSendTo($db, $to)) {
+            return null;
+        }
+
+        $last = WhatsAppMessagingWindow::lastInboundAt($db, $to) ?? 'never';
+        error_log("WA_WINDOW_BLOCK kind={$kind} to={$to} last_inbound={$last}");
+
+        return [
+            'success' => false,
+            'status_code' => 0,
+            'blocked' => true,
+            'response' => [
+                'error' => [
+                    'code' => 'outside_messaging_window',
+                    'message' => 'Blocked: recipient has not messaged Sendra within 23 hours',
+                    'last_inbound_at' => $last === 'never' ? null : $last,
+                ],
+            ],
+        ];
+    }
+
+    /**
      * Make HTTP request to WhatsApp API
      */
     private function makeRequest($url, $payload)
     {
+        $decoded = is_string($payload) ? json_decode($payload, true) : null;
+        $to = is_array($decoded) ? (string) ($decoded['to'] ?? '') : '';
+        $type = is_array($decoded) ? (string) ($decoded['type'] ?? 'text') : 'text';
+        $blocked = $this->blockedOutsideMessagingWindow($to, $type !== '' ? $type : 'session');
+        if ($blocked !== null) {
+            return $blocked;
+        }
+
         error_log("=== Making API Request ===");
         error_log("URL: $url");
         error_log("Payload: $payload");

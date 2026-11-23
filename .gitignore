@@ -74,3 +74,13 @@ var/exports/
 var/**/*.lock
 var/**/*.json
 !var/**/.gitkeep
+
+# PHP dependencies (install via composer)
+/vendor/
+**/vendor/
+
+# Backup / vault tooling artifacts
+*.age
+*.sql.age
+rclone.conf
+**/rclone.conf

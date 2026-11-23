@@ -354,6 +354,12 @@ final class Kernel
         if ($messageLower === 'create_arc_wallet') {
             return new IntentMatch('cmd', 'create_arc');
         }
+        if (\AptosV2\Support\PasskeyPreference::isOptInMessage($messageLower)) {
+            return new IntentMatch('cmd', 'opt_in_passkey');
+        }
+        if (\AptosV2\Support\PasskeyPreference::isOptOutMessage($messageLower)) {
+            return new IntentMatch('cmd', 'opt_out_passkey');
+        }
         if ($messageLower === 'sell' || (str_starts_with($messageLower, 'sell ') && !preg_match('/\b(naira|ngn)\b/', $messageLower))) {
             return new IntentMatch('sell', 'entry');
         }

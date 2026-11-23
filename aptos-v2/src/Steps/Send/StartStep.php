@@ -20,6 +20,13 @@ final class StartStep extends AbstractStep
 {
     public function handle(StepContext $ctx): StepResult
     {
+        $hold = \App\Services\SendraTxMonitorService::blockMessage($ctx->db(), $ctx->from);
+        if ($hold !== null) {
+            $this->reply($ctx, $hold);
+
+            return StepResult::complete(['action' => 'activity_hold']);
+        }
+
         if (IntentParser::isHelpOnly($ctx->messageLower)) {
             $this->reply(
                 $ctx,
@@ -29,6 +36,7 @@ final class StartStep extends AbstractStep
                 "`send 50 USDT to 2348012345678`\n" .
                 "`send 10 USDC to 0x1234...`\n\n" .
                 "Recipient can be a *phone number*, *Aptos address*, or *Stellar address*.\n" .
+                "For Stellar exchanges you can add a memo: `send 10 USDC to G… memo 12345`\n" .
                 'Supported currencies: *USDT*, *USDC*'
             );
 

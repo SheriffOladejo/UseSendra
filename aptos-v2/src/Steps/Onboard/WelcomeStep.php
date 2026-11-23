@@ -27,7 +27,7 @@ final class WelcomeStep extends AbstractStep
                 $ctx->from,
                 "Hi 👋 *{$name}*, I'm Sendra.\n\n" .
                 "We found *{$voucherCount}* escrowed voucher{$plural} waiting for this phone number.\n\n" .
-                "Create your Sendra account and we'll release it to your wallet automatically.",
+                "Create your account, set up passkey wallets, and we'll release it automatically.",
                 [
                     'create_account' => 'Create an Account',
                 ]

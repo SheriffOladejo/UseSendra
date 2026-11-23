@@ -12,7 +12,10 @@ final class Guard
 {
     public static function entryBlock(StepContext $ctx): ?StepResult
     {
-        if (empty($ctx->user['aptos_address'])) {
+        if (\AptosV2\Support\AptosAddress::activeFromUser($ctx->user) === null
+            && \AptosV2\Support\AptosAddress::fromUser($ctx->user) === null
+            && \AptosV2\Support\AptosAddress::passkeyFromUser($ctx->user) === null
+        ) {
             $ctx->whatsapp()->sendMessage($ctx->from, '❌ No wallet on file. Type *hi* to get started.');
 
             return StepResult::complete(['action' => 'polymarket_blocked']);

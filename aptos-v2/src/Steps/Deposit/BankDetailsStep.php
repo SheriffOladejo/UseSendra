@@ -5,13 +5,18 @@ declare(strict_types=1);
 namespace AptosV2\Steps\Deposit;
 
 use App\Services\SendraCentiivRampService;
+use App\Services\SendraOneClickService;
 use AptosV2\Core\AbstractStep;
 use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
+use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Steps\Commands\CommandSupport;
 
 /**
  * Direct Bank Offramp — collects/verifies payout bank account details.
+ *
+ * Non-native networks (Base / Solana / Arbitrum / Stellar) open a Centiiv order
+ * with a temporary deposit address on that chain. Aptos can bridge via 1Click.
  */
 final class BankDetailsStep extends AbstractStep
 {
@@ -36,6 +41,8 @@ final class BankDetailsStep extends AbstractStep
         $acctNum = null;
         $bankQuery = null;
         $bankName = null;
+        $acctName = null;
+        $bankCode = null;
 
         if (strtolower($rawMsg) === 'yes' && $savedAcctNum !== '') {
             $acctNum = $savedAcctNum;
@@ -61,7 +68,7 @@ final class BankDetailsStep extends AbstractStep
         $centiiv = new SendraCentiivRampService();
 
         // Resolve bank if new bank details passed
-        if ($acctName === null || $bankCode === null) {
+        if ($acctName === null || $bankCode === null || $bankCode === '') {
             $this->reply($ctx, "🔍 Verifying bank account details...");
 
             $banksRes = $centiiv->getBanks();
@@ -85,7 +92,7 @@ final class BankDetailsStep extends AbstractStep
             $verifyRes = $centiiv->verifyBankAccount($bankCode, $acctNum);
             $vData = $verifyRes['data']['data'] ?? $verifyRes['data'] ?? [];
             $acctName = trim((string) ($vData['accountName'] ?? $vData['account_name'] ?? ''));
-            $acctName = preg_replace('/\s+/', ' ', $acctName);
+            $acctName = preg_replace('/\s+/', ' ', $acctName) ?? $acctName;
 
             if (empty($verifyRes['success']) || $acctName === '') {
                 $errDetail = $verifyRes['error'] ?? 'Account number not found on this bank';
@@ -110,9 +117,11 @@ final class BankDetailsStep extends AbstractStep
         ]);
 
         $estNairaStr = '0';
+        $estNaira = 0.0;
         if (!empty($quoteRes['success']) && is_array($quoteRes['data'] ?? null)) {
             $sum = SendraCentiivRampService::summarizeQuoteNgn($quoteRes['data'], $amount);
-            $estNairaStr = number_format((float) ($sum['receive_ngn'] ?? 0), 0, '.', ',');
+            $estNaira = (float) ($sum['receive_ngn'] ?? 0);
+            $estNairaStr = number_format($estNaira, 0, '.', ',');
         }
 
         $refundAddress = match (strtolower($network)) {
@@ -123,13 +132,14 @@ final class BankDetailsStep extends AbstractStep
         };
 
         // Create order with native network specified (Centiiv natively handles Base, Solana, Arbitrum, Stellar)
+        // Description must include WhatsApp phone so webhooks can resolve the user even when Centiiv strips metadata.
         $orderBody = [
             'fromAsset' => $asset,
             'toAsset' => 'NGN',
             'amount' => $amount,
             'network' => strtoupper($network),
             'refundAddress' => $refundAddress,
-            'description' => "Sendra Direct Cashout {$amount} {$asset} on {$network}",
+            'description' => "Sendra WhatsApp sell {$ctx->from} (direct {$network} cashout)",
             'beneficiary' => SendraCentiivRampService::buildOfframpBeneficiaryWithVerify(
                 $acctNum,
                 $bankCode,
@@ -141,13 +151,16 @@ final class BankDetailsStep extends AbstractStep
             ),
             'metadata' => [
                 'user_phone' => $ctx->from,
+                'userPhone' => $ctx->from,
                 'source' => 'sendra_whatsapp',
                 'deposit_network' => strtolower($network),
+                'sendra_ledger_asset' => $asset,
+                'sendra_ledger_amount' => (string) $amount,
             ],
         ];
 
         $orderRes = $centiiv->createConversionOrder($orderBody);
-        $orderData = $orderRes['data'] ?? [];
+        $orderData = is_array($orderRes['data'] ?? null) ? $orderRes['data'] : [];
 
         $centiivDepositAddress = $orderData['temporaryWallet']['publicAddress']
             ?? $orderData['depositAddress']
@@ -160,11 +173,13 @@ final class BankDetailsStep extends AbstractStep
             return StepResult::complete(['action' => 'deposit_bank_order_failed']);
         }
 
-        $depositAddress = $centiivDepositAddress;
+        $depositAddress = (string) $centiivDepositAddress;
         $depositMemo = $orderData['temporaryWallet']['memo']
             ?? $orderData['memo']
             ?? $orderData['destinationTag']
             ?? null;
+        $orderId = SendraCentiivRampService::extractOrderId($orderData) ?? '';
+        $orderIdHex = SendraCentiivRampService::extractOrderIdHex($orderData);
 
         // If network is Aptos (Sendra native), bridge Aptos -> Centiiv deposit address via 1Click
         if (strtolower($network) === 'aptos') {
@@ -176,7 +191,7 @@ final class BankDetailsStep extends AbstractStep
                 'aptos',
                 $asset,
                 $amountSmallest,
-                $centiivDepositAddress
+                $depositAddress
             );
 
             $oneclickRes = $oneclick->requestQuote($quoteBody);
@@ -185,37 +200,54 @@ final class BankDetailsStep extends AbstractStep
             $oneclickMemo = $qData['depositMemo'] ?? null;
 
             if (!empty($oneclickRes['success']) && $oneclickAddress !== null && $oneclickAddress !== '') {
-                $depositAddress = $oneclickAddress;
+                $depositAddress = (string) $oneclickAddress;
                 $depositMemo = $oneclickMemo;
             } else {
                 error_log("BankDetailsStep: 1Click quote failed for network {$network}: " . json_encode($oneclickRes));
             }
         }
 
-        // Save pending transaction
+        $phoneId = $ctx->whatsapp()->getPhoneNumberId();
+        $meta = [
+            'kind' => 'centiiv_direct_offramp',
+            'network' => $network,
+            'deposit_network' => strtolower($network),
+            'deposit_address' => $depositAddress,
+            'deposit_memo' => $depositMemo,
+            'centiiv_payin_address' => $centiivDepositAddress,
+            'centiiv_order_id' => $orderId !== '' ? $orderId : null,
+            'centiiv_order_id_hex' => $orderIdHex,
+            'account_number' => $acctNum,
+            'bank_code' => $bankCode,
+            'account_name' => $acctName,
+            'bank_name' => $bankName,
+            'estimated_naira' => $estNairaStr,
+            'target_receive_ngn' => $estNaira,
+            'receive_ngn_display' => $estNairaStr,
+            'sendra_quoted_receive_ngn' => $estNaira,
+            'sendra_ledger_asset' => $asset,
+            'sendra_ledger_amount' => (string) $amount,
+            'aptos_v2' => true,
+            'origin_whatsapp_phone_id' => $phoneId,
+        ];
+
+        // Persist so Centiiv webhooks can send receipts and admin can count the offramp.
         try {
-            $stmt = $ctx->db->prepare("
-                INSERT INTO pending_transactions 
-                (user_id, tx_type, amount, currency, status, created_at, human_description)
-                VALUES (?, 'deposit_centiiv_direct_offramp', ?, ?, 'pending', NOW(), ?)
-            ");
-            $stmt->execute([
-                $ctx->user['Id'] ?? $ctx->user['id'],
-                $amount,
-                $asset,
-                json_encode([
-                    'network' => $network,
-                    'deposit_address' => $depositAddress,
-                    'deposit_memo' => $depositMemo,
-                    'account_number' => $acctNum,
-                    'bank_code' => $bankCode,
-                    'account_name' => $acctName,
-                    'bank_name' => $bankName,
-                    'estimated_naira' => $estNairaStr,
-                    'aptos_v2' => true,
-                    'origin_whatsapp_phone_id' => $ctx->phoneId,
-                ]),
+            /** @var PendingTransactionRepository $pendingTx */
+            $pendingTx = $ctx->services->get('pending_tx');
+            $pendingId = $pendingTx->create([
+                'user_phone' => $ctx->from,
+                'tx_type' => 'deposit_centiiv_direct_offramp',
+                'amount' => (string) $amount,
+                'currency' => $asset,
+                'recipient_address' => substr($depositAddress, 0, 70),
+                'human_description' => json_encode($meta, JSON_UNESCAPED_UNICODE),
+                'expires_at' => date('Y-m-d H:i:s', time() + 35 * 60),
             ]);
+            error_log(
+                "BankDetailsStep: pending created id={$pendingId} phone={$ctx->from} network={$network}"
+                . ($orderId !== '' ? " order={$orderId}" : '')
+            );
         } catch (\Throwable $e) {
             error_log('Failed to save deposit_centiiv_direct_offramp pending row: ' . $e->getMessage());
         }
@@ -236,7 +268,7 @@ final class BankDetailsStep extends AbstractStep
         // Standalone Memo Message for 1-Tap Copy (if memo exists)
         if ($depositMemo !== null && $depositMemo !== '') {
             $this->reply($ctx, "📌 *Memo / Destination Tag:*");
-            $this->reply($ctx, $depositMemo);
+            $this->reply($ctx, (string) $depositMemo);
         }
 
         // Instructions message
@@ -246,7 +278,8 @@ final class BankDetailsStep extends AbstractStep
             "📋 *Instructions:*\n" .
             "• Copy the address above\n" .
             "• Transfer on the *{$network} Network* only\n" .
-            "• Bank payout will process automatically once transfer is confirmed";
+            "• Bank payout will process automatically once transfer is confirmed\n" .
+            "• You'll get a receipt on WhatsApp when the bank transfer completes";
 
         $this->reply($ctx, $instructionsText);
 

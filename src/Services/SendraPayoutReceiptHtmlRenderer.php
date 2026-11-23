@@ -48,7 +48,7 @@ final class SendraPayoutReceiptHtmlRenderer
             return null;
         }
 
-        $ok = self::screenshotHtml($htmlPath, $pngPath);
+        $ok = self::screenshotHtml($htmlPath, $pngPath, 1100);
         @unlink($htmlPath);
         if (!$ok || !is_readable($pngPath)) {
             @unlink($pngPath);
@@ -79,7 +79,8 @@ final class SendraPayoutReceiptHtmlRenderer
             return null;
         }
 
-        $ok = self::screenshotHtml($htmlPath, $pngPath);
+        // Buy layout is taller (verify QR); default 900 clipped the bottom of the QR.
+        $ok = self::screenshotHtml($htmlPath, $pngPath, 1100);
         @unlink($htmlPath);
         if (!$ok || !is_readable($pngPath)) {
             @unlink($pngPath);
@@ -130,7 +131,9 @@ final class SendraPayoutReceiptHtmlRenderer
     private static function viewModel(array $model, string $root): array
     {
         $withdrawAsset = strtoupper(trim((string) ($model['withdraw_asset'] ?? 'USDC')));
-        $feeAsset      = strtoupper(trim((string) ($model['fee_asset'] ?? $withdrawAsset)));
+        if ($withdrawAsset === '') {
+            $withdrawAsset = 'USDC';
+        }
 
         $amt = $model['amount_ngn'] ?? null;
         $fiatCurrency = SendraCentiivPayoutReceiptFactory::receiptFiatCurrency($model);
@@ -143,19 +146,17 @@ final class SendraPayoutReceiptHtmlRenderer
             ? self::formatCrypto((float) $withdrawAmt, $withdrawAsset)
             : ('— ' . $withdrawAsset);
 
-        $conversionRate = trim((string) ($model['conversion_rate'] ?? ''));
-        if ($conversionRate === '' && is_numeric($withdrawAmt) && is_numeric($amt) && (float) $withdrawAmt > 0) {
-            $symbol = SendraCentiivPayoutReceiptFactory::fiatCurrencySymbol($fiatCurrency);
-            $decimals = in_array($fiatCurrency, ['XOF', 'XAF', 'UGX', 'RWF', 'TZS', 'ETB'], true) ? 0 : 2;
-            $conversionRate = $symbol . number_format((float) $amt / (float) $withdrawAmt, $decimals, '.', ',');
-        }
-        $conversionRate = self::conversionRateNgnOnly($conversionRate);
+        $conversionRate = SendraReceiptVerificationService::rateWithAsset(
+            trim((string) ($model['conversion_rate'] ?? '')),
+            $withdrawAsset,
+            $amt,
+            $withdrawAmt,
+            $fiatCurrency
+        );
 
-        $transactionFeeRow = '';
         $feeDisplay = SendraCentiivPayoutReceiptFactory::formatTransactionFeeDisplay($model);
-        if ($feeDisplay !== null && $feeDisplay !== '') {
-            $transactionFeeRow = '<div class="row"><span class="k">Transaction fees:</span><span class="v">'
-                . self::e($feeDisplay) . '</span></div>';
+        if ($feeDisplay === null || $feeDisplay === '') {
+            $feeDisplay = 'Free';
         }
 
         $ref = trim((string) ($model['display_reference'] ?? ''));
@@ -169,29 +170,44 @@ final class SendraPayoutReceiptHtmlRenderer
         $bankRemark = trim((string) ($model['bank_remark'] ?? ''));
         $bankRemarkRow = '';
         if ($bankRemark !== '' && stripos($bankRemark, $ref) === false) {
-            $bankRemarkRow = '<div class="row"><span class="k">Opay remark:</span><span class="v">'
+            $bankRemarkRow = '<div class="row"><span class="k">Opay remark</span><span class="v">'
                 . self::e($bankRemark) . '</span></div>';
         }
+
+        $completedAt = trim((string) ($model['completed_at'] ?? ''));
+        if ($completedAt === '') {
+            $completedAt = SendraCentiivPayoutReceiptFactory::formatReceiptNow('j M Y, g:i A T');
+        }
+
+        $verify = SendraReceiptVerificationService::buildForReceiptModel(array_merge($model, [
+            'display_reference' => $ref,
+            'completed_at' => $completedAt,
+            'conversion_rate' => $conversionRate,
+        ]), 'sell');
 
         $fontRegular = self::fontFile($root, 'Inter-Regular.ttf');
         $fontBold    = self::fontFile($root, 'Inter-Bold.ttf');
         $logoPath    = $root . '/assets/images/sendra-logo.png';
+        $noisePath   = $root . '/assets/images/receipt-noise.png';
+        $assetIcon   = self::cryptoIconHtml($root, $withdrawAsset);
 
         return [
             'logo_uri'         => is_readable($logoPath) ? self::fileUri($logoPath) : '',
+            'noise_uri'        => is_readable($noisePath) ? self::fileUri($noisePath) : '',
             'font_regular_uri' => $fontRegular !== null ? self::fileUri($fontRegular) : '',
             'font_bold_uri'    => $fontBold !== null ? self::fileUri($fontBold) : '',
             'amount_ngn'       => self::e($amountFiat),
             'withdraw_amount'  => self::e($withdrawStr),
             'conversion_rate'  => self::e($conversionRate),
-            'transaction_fee_row' => $transactionFeeRow,
-            'bank_name'        => self::e(self::upper(trim((string) ($model['bank_name'] ?? '—')))),
-            'account_name'     => self::e(self::upper(trim((string) ($model['account_name'] ?? ($model['recipient'] ?? '—'))))),
-            'account_number'   => self::e(trim((string) ($model['account_number'] ?? '—'))),
-            'sender_name'      => self::e(trim((string) ($model['sender_name'] ?? SendraCentiivPayoutReceiptFactory::resolveReceiptSenderLabel(false)))),
+            'transaction_fee'  => self::e($feeDisplay),
+            'bank_name'        => self::e(trim((string) ($model['bank_name'] ?? '—')) ?: '—'),
+            'account_name'     => self::e(trim((string) ($model['account_name'] ?? ($model['recipient'] ?? '—'))) ?: '—'),
+            'account_number'   => self::e(trim((string) ($model['account_number'] ?? '—')) ?: '—'),
             'display_reference'=> self::e($ref),
             'bank_remark_row'  => $bankRemarkRow,
-            'completed_at'     => self::e(trim((string) ($model['completed_at'] ?? SendraCentiivPayoutReceiptFactory::formatReceiptNow('M d, Y g:i A')))),
+            'completed_at'     => self::e($completedAt),
+            'crypto_icon_html' => $assetIcon,
+            'qr_data_uri'      => $verify['qr_data_uri'],
         ];
     }
 
@@ -202,9 +218,12 @@ final class SendraPayoutReceiptHtmlRenderer
     private static function viewModelBuy(array $model, string $root): array
     {
         $asset = strtoupper(trim((string) ($model['receive_asset'] ?? 'USDC')));
+        if ($asset === '') {
+            $asset = 'USDC';
+        }
         $amt = $model['amount_ngn'] ?? null;
         $amountNgn = is_numeric($amt)
-            ? '₦ ' . number_format((float) $amt, abs((float) $amt - round((float) $amt)) < 0.005 ? 0 : 2, '.', ',')
+            ? SendraCentiivPayoutReceiptFactory::formatFiatReceiptAmount((float) $amt, 'NGN')
             : '—';
 
         $recv = $model['receive_amount'] ?? null;
@@ -212,46 +231,68 @@ final class SendraPayoutReceiptHtmlRenderer
             ? self::formatCrypto((float) $recv, $asset)
             : ('— ' . $asset);
 
-        $rate = trim((string) ($model['conversion_rate'] ?? ''));
-        if ($rate === '' && is_numeric($recv) && is_numeric($amt) && (float) $recv > 0) {
-            $rate = '₦' . number_format((float) $amt / (float) $recv, 2, '.', ',');
-        }
+        $rate = SendraReceiptVerificationService::rateWithAsset(
+            trim((string) ($model['conversion_rate'] ?? '')),
+            $asset,
+            $amt,
+            $recv,
+            'NGN'
+        );
 
         $feeDisplay = SendraCentiivPayoutReceiptFactory::formatTransactionFeeDisplay($model);
-        $transactionFeeRow = '';
-        if ($feeDisplay !== null && $feeDisplay !== '') {
-            $transactionFeeRow = '<div class="row"><span class="k">Transaction fees:</span><span class="v">'
-                . self::e($feeDisplay) . '</span></div>';
+        if ($feeDisplay === null || $feeDisplay === '') {
+            $feeDisplay = 'Free';
         }
 
-        $oneclick = trim((string) ($model['oneclick_reference'] ?? ''));
-        $oneclickRow = '';
-        if ($oneclick !== '') {
-            $oneclickRow = '<div class="row"><span class="k">1Click ref:</span><span class="v">'
-                . self::e($oneclick) . '</span></div>';
+        $completedAt = trim((string) ($model['completed_at'] ?? ''));
+        if ($completedAt === '') {
+            $completedAt = SendraCentiivPayoutReceiptFactory::formatReceiptNow('j M Y, g:i A T');
         }
+
+        $ref = trim((string) ($model['display_reference'] ?? '—')) ?: '—';
+        $verify = SendraReceiptVerificationService::buildForReceiptModel(array_merge($model, [
+            'display_reference' => $ref,
+            'completed_at' => $completedAt,
+            'conversion_rate' => $rate,
+        ]), 'buy');
 
         $fontRegular = self::fontFile($root, 'Inter-Regular.ttf');
         $fontBold    = self::fontFile($root, 'Inter-Bold.ttf');
         $logoPath    = $root . '/assets/images/sendra-logo.png';
+        $noisePath   = $root . '/assets/images/receipt-noise.png';
 
         return [
             'logo_uri'          => is_readable($logoPath) ? self::fileUri($logoPath) : '',
+            'noise_uri'         => is_readable($noisePath) ? self::fileUri($noisePath) : '',
             'font_regular_uri'  => $fontRegular !== null ? self::fileUri($fontRegular) : '',
             'font_bold_uri'     => $fontBold !== null ? self::fileUri($fontBold) : '',
             'amount_ngn'        => self::e($amountNgn),
             'receive_amount'    => self::e($recvStr),
-            'conversion_rate'   => self::e($rate !== '' ? $rate : '—'),
-            'transaction_fee_row' => $transactionFeeRow,
-            'payment_method'    => self::e(trim((string) ($model['payment_method'] ?? 'Bank transfer'))),
-            'bank_name'         => self::e(self::upper(trim((string) ($model['bank_name'] ?? '—')))),
-            'account_name'      => self::e(self::upper(trim((string) ($model['account_name'] ?? '—')))),
-            'account_number'    => self::e(trim((string) ($model['account_number'] ?? '—'))),
-            'display_reference' => self::e(trim((string) ($model['display_reference'] ?? '—'))),
-            'oneclick_row'      => $oneclickRow,
-            'completed_at'      => self::e(trim((string) ($model['completed_at'] ?? SendraCentiivPayoutReceiptFactory::formatReceiptNow('M d, Y g:i A')))),
-            'status_label'      => self::e(trim((string) ($model['status_label'] ?? 'Successful'))),
+            'conversion_rate'   => self::e($rate),
+            'transaction_fee'   => self::e($feeDisplay),
+            'bank_name'         => self::e(trim((string) ($model['bank_name'] ?? '—')) ?: '—'),
+            'account_name'      => self::e(trim((string) ($model['account_name'] ?? '—')) ?: '—'),
+            'account_number'    => self::e(trim((string) ($model['account_number'] ?? '—')) ?: '—'),
+            'display_reference' => self::e($ref),
+            'completed_at'      => self::e($completedAt),
+            'crypto_icon_html'  => self::cryptoIconHtml($root, $asset),
+            'qr_data_uri'       => $verify['qr_data_uri'],
         ];
+    }
+
+    private static function cryptoIconHtml(string $root, string $asset): string
+    {
+        $asset = strtoupper(trim($asset));
+        $file = match ($asset) {
+            'USDT' => 'usdt.png',
+            default => 'usdc.png',
+        };
+        $path = $root . '/assets/images/' . $file;
+        if (is_readable($path)) {
+            return '<img class="usdc-img" src="' . self::e(self::fileUri($path)) . '" alt="" />';
+        }
+
+        return '<span class="usdc-fallback" aria-hidden="true"></span>';
     }
 
     /**

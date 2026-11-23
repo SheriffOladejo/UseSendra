@@ -89,6 +89,7 @@ export type CustomersResponse = {
     number: string
     wallet: string
     walletShort: string
+    walletType?: 'passkey' | 'custodial' | 'none'
     kycStatus: string
   }>
 }

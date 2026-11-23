@@ -12,8 +12,10 @@ use App\Services\WhatsAppService;
 use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Services\Sell\NativeArcOfframpExecutionService;
 use AptosV2\Services\Sell\NativeStellarOfframpExecutionService;
+use AptosV2\Services\Migration\WalletMigrationExecutionService;
 use AptosV2\Services\Send\ClaimedTransferExecutionService;
 use AptosV2\Services\Swap\ClaimedSwapExecutionService;
+use AptosV2\Support\CustodialMigration;
 
 /**
  * Web PIN confirmation: verify PIN, claim pending row, execute or spawn off-ramp worker.
@@ -34,7 +36,13 @@ final class PostPinExecutionService
         private NativeStellarOfframpExecutionService $stellarOfframp,
         private NativeArcOfframpExecutionService $arcOfframp,
         private DayaOfframpExecutionService $dayaOfframp,
+        private ?WalletMigrationExecutionService $walletMigration = null,
     ) {
+        $this->walletMigration = $walletMigration ?? new WalletMigrationExecutionService(
+            $this->userModel,
+            $this->whatsapp,
+            $this->pendingTx,
+        );
     }
 
     /**
@@ -147,7 +155,11 @@ final class PostPinExecutionService
 
         $this->userModel->clearPendingTransaction($phone);
 
-        if (empty($user['encrypted_private_key'])) {
+        $pending = $this->pendingTx->findById($pendingId) ?? $pending;
+        $txType = (string) ($pending['tx_type'] ?? '');
+        $isMigrationSweep = $txType === CustodialMigration::TX_TYPE;
+
+        if (empty($user['encrypted_private_key']) && !$isMigrationSweep) {
             $accountType = $user['account_type'] ?? 'unknown';
             if ($accountType === 'petra') {
                 $this->whatsapp->sendMessage(
@@ -169,8 +181,17 @@ final class PostPinExecutionService
             );
         }
 
-        $pending = $this->pendingTx->findById($pendingId) ?? $pending;
-        $txType = (string) ($pending['tx_type'] ?? '');
+        if ($isMigrationSweep && !CustodialMigration::hasCustodialKeys($user)) {
+            $this->whatsapp->sendMessage(
+                $phone,
+                '⚠️ No custodial wallet keys found to move funds from. Contact support@usesendra.com'
+            );
+
+            return PostPinResult::fail(
+                'No custodial keys for migration.',
+                PostPinResult::REASON_NO_PRIVATE_KEY
+            );
+        }
 
         if ($this->isOfframpTxType($txType)) {
             if ($deferPostSendPoll) {
@@ -261,6 +282,9 @@ final class PostPinExecutionService
         }
         if ($txType === 'voucher_escrow_fund') {
             return $this->executeVoucherEscrow($phone, $user, $pending);
+        }
+        if ($txType === CustodialMigration::TX_TYPE) {
+            return $this->walletMigration->execute($phone, $user, $pending);
         }
 
         return ['success' => false, 'error' => 'Unsupported transaction type.'];

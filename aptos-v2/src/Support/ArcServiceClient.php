@@ -46,6 +46,17 @@ final class ArcServiceClient
     }
 
     /**
+     * Estimate Arc network fee (USDC) for a passkey UserOp or custodial transfer.
+     *
+     * @param array{arc_address?: string, sender?: string, recipient?: ?string, amount?: ?string, mode?: string} $payload
+     * @return array<string, mixed>
+     */
+    public function estimateFee(array $payload, int $timeoutSeconds = 15): array
+    {
+        return $this->postJson($this->baseUrl() . '/accounts/estimate-fee', $payload, $timeoutSeconds);
+    }
+
+    /**
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */
