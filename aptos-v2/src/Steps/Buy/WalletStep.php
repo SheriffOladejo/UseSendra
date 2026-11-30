@@ -38,18 +38,18 @@ final class WalletStep extends AbstractStep
 
         if ($chain === WalletChoice::SOLANA) {
             $asset = strtoupper((string) $ctx->stateValue('asset', 'USDC'));
-            if ($asset !== 'USDC') {
+            if (!in_array($asset, ['USDC', 'USDT'], true)) {
                 $this->reply(
                     $ctx,
-                    'Solana buy currently lands *USDC* at an address you paste. Choose *Aptos* or *Stellar* for USDT, or start again with *buy* USDC.'
+                    'Solana buy lands *USDC* or *USDT* at an address you paste. Start again with *buy USDC* or *buy USDT*.'
                 );
 
-                return StepResult::stay(['action' => 'buy_solana_usdc_only']);
+                return StepResult::stay(['action' => 'buy_solana_asset_unsupported']);
             }
             $this->reply(
                 $ctx,
                 "Sendra doesn't have a Solana wallet.\n\n"
-                . "Paste the *Solana address* that should receive USDC after you pay Naira. Sendra sends it there.\n\n"
+                . "Paste the *Solana address* that should receive {$asset} after you pay Naira. Sendra sends it there.\n\n"
                 . '*cancel* stops.'
             );
 
@@ -57,6 +57,12 @@ final class WalletStep extends AbstractStep
                 'dest_chain' => 'solana',
                 'asset' => $asset,
             ], ['action' => 'buy_solana_address_prompt']);
+        }
+
+        if ($chain === WalletChoice::APTOS && \App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+            $this->reply($ctx, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+            return StepResult::complete(['action' => 'buy_aptos_oneclick_paused']);
         }
 
         if ($chain === WalletChoice::POLYGON) {

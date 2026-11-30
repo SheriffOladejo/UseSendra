@@ -49,41 +49,72 @@ final class NairaSizingService
 
         $rail = strtolower((string) ($ctx->stateValue('payout_rail', '')));
 
-        // BoundlessPay XOF funds via NGN VA checkout — never size crypto via Centiiv/1Click here.
-        if (($fiat === 'XOF' || $rail === 'boundlesspay' || $rail === 'boundless')
-            && $rail !== 'kora'
-            && SendraBoundlessPayRampService::isXofRail()
-        ) {
-            error_log("NairaSizingService: refusing Centiiv crypto sizing for BoundlessPay XOF wa={$from}");
-            $this->whatsapp->sendMessage(
-                $from,
-                "❌ This XOF MoMo payout is funded by Naira transfer (not USDT/USDC wallet).\n\nType *cancel*, then try again: *send 2000 xof to …*"
-            );
-
-            return null;
-        }
-
         $bpMeta = null;
         $koraMeta = null;
         $sizingTarget = $targetNgn;
         $sizingFiat = 'NGN';
 
-        // Kora MoMo: target_receive_ngn holds destination fiat (GHS/KES/…); size NGN via Kora rates first.
+        // BoundlessPay XOF: target_receive_ngn holds destination XOF; size NGN via BP quote first.
+        if (($fiat === 'XOF' || $rail === 'boundlesspay' || $rail === 'boundless')
+            && $rail !== 'kora' && $rail !== 'korapay'
+            && SendraBoundlessPayRampService::isXofRail()
+        ) {
+            $country = strtoupper((string) ($ctx->stateValue('xof_country', $ctx->stateValue('dest_country', ''))));
+            if ($country === '') {
+                $acct = preg_replace('/\D/', '', (string) ($ctx->stateValue('preset_account', $ctx->stateValue('account_number', '')))) ?? '';
+                $country = (string) (\AptosV2\Support\XofCorridorCatalog::countryCodeFromPhone($acct) ?? 'BJ');
+            }
+            $sized = SendraBoundlessPayRampService::estimateNgnForXofPayout($country, $targetNgn, 'MobileMoney:XOF');
+            if (empty($sized['success'])) {
+                $err = (string) ($sized['error'] ?? 'BoundlessPay rate failed');
+                $this->whatsapp->sendMessage($from, "❌ Could not price this XOF MoMo payout right now.\n\n{$err}\n\nTry again shortly.");
+
+                return null;
+            }
+            $ngnOnBp = (float) ($sized['ngn_amount'] ?? 0);
+            $payStack = SendraBoundlessPayRampService::buildCentiivVaUserPayQuote($ngnOnBp);
+            if (empty($payStack['success'])) {
+                $err = (string) ($payStack['error'] ?? 'Could not size Naira funding');
+                $this->whatsapp->sendMessage($from, "❌ Could not price this XOF MoMo payout right now.\n\n{$err}\n\nTry again shortly.");
+
+                return null;
+            }
+            // Crypto must cover full stack (BP cushion + deposit + Centiiv + Sendra).
+            $sizingTarget = (float) ($payStack['user_pay_ngn'] ?? $payStack['transfer_to_boundlesspay_ngn'] ?? $ngnOnBp);
+            $bpMeta = array_merge($sized, $payStack);
+            $bpMeta['ngn_amount'] = $ngnOnBp;
+            if ($sizingTarget < 100) {
+                $this->whatsapp->sendMessage($from, '❌ Amount too small after conversion. Try a larger payout.');
+
+                return null;
+            }
+        }
+
+        // Kora MoMo/bank: target_receive_ngn holds destination fiat; gross up payout+funding fees into NGN.
         if ($rail === 'kora' || $rail === 'korapay') {
             $destCcy = strtoupper((string) ($ctx->stateValue('kora_dest_currency', $fiat)));
             if ($destCcy === '' || $destCcy === 'NGN') {
                 $destCcy = $fiat !== '' ? $fiat : 'GHS';
             }
-            $sized = \App\Services\SendraKoraRampService::estimateNgnForDestPayout($destCcy, $targetNgn);
+            $payoutType = strtolower(trim((string) $ctx->stateValue('kora_payout_type', 'mobile_money')));
+            if ($payoutType !== 'bank_account' && $payoutType !== 'bank') {
+                $payoutType = 'mobile_money';
+            } else {
+                $payoutType = 'bank_account';
+            }
+            $sized = \App\Services\SendraKoraRampService::buildUserPayQuote($destCcy, $targetNgn, $payoutType);
             if (empty($sized['success'])) {
                 $err = (string) ($sized['error'] ?? 'Kora rate failed');
                 $this->whatsapp->sendMessage($from, "❌ Could not price this MoMo payout right now.\n\n{$err}\n\nTry again shortly.");
 
                 return null;
             }
-            $sizingTarget = (float) ($sized['ngn_amount'] ?? 0);
+            // Crypto must cover full pay stack (deposit + Centiiv + Sendra) so Kora lands dest_gross.
+            $sizingTarget = (float) ($sized['user_pay_ngn'] ?? $sized['transfer_to_kora_ngn'] ?? $sized['ngn_on_kora'] ?? 0);
             $koraMeta = $sized;
             $koraMeta['dest_currency'] = $destCcy;
+            $koraMeta['ngn_amount'] = (float) ($sized['ngn_on_kora'] ?? 0);
+            $koraMeta['dest_amount'] = (float) ($sized['target_dest'] ?? $targetNgn);
             if ($sizingTarget < 100) {
                 $this->whatsapp->sendMessage($from, '❌ Amount too small after conversion. Try a larger payout.');
 
@@ -359,23 +390,53 @@ final class NairaSizingService
         ];
         if ($fiat === 'XOF' && SendraBoundlessPayRampService::isXofRail()) {
             $patch['payout_rail'] = 'boundlesspay';
+            $patch['funding_rail'] = 'boundlesspay_wallet';
         }
         if (is_array($bpMeta) && !empty($bpMeta['success'])) {
+            $ngnNeed = (float) ($bpMeta['ngn_on_boundlesspay'] ?? $bpMeta['ngn_amount'] ?? 0);
+            $transferNgn = (float) ($bpMeta['transfer_to_boundlesspay_ngn'] ?? $ngnNeed);
+            $patch['payout_rail'] = 'boundlesspay';
+            $patch['funding_rail'] = 'boundlesspay_wallet';
             $patch['boundlesspay_quote_id'] = (string) ($bpMeta['quote_id'] ?? '');
-            $patch['boundlesspay_ngn_amount'] = (float) ($bpMeta['ngn_amount'] ?? 0);
+            $patch['boundlesspay_ngn_amount'] = $ngnNeed;
+            $patch['boundlesspay_transfer_ngn'] = $transferNgn;
             $patch['boundlesspay_fee_ngn'] = (float) ($bpMeta['fee'] ?? 0);
             $patch['boundlesspay_rate'] = (float) ($bpMeta['rate'] ?? 0);
             $patch['boundlesspay_xof_amount'] = (float) ($bpMeta['xof_amount'] ?? $targetNgn);
+            $patch['boundlesspay_deposit_fee_ngn'] = (float) ($bpMeta['deposit_fee_ngn'] ?? 0);
+            $patch['boundlesspay_sendra_fee_ngn'] = (float) ($bpMeta['sendra_fee_ngn'] ?? 0);
+            $patch['boundlesspay_centiiv_disburse_fee_ngn'] = (float) ($bpMeta['centiiv_disburse_fee_ngn'] ?? 0);
+            $patch['boundlesspay_transfer_fee_ngn'] = (float) ($bpMeta['bp_transfer_fee_ngn'] ?? 0);
+            $patch['sendra_intermediary_payout'] = '1';
+            $patch['sendra_requested_ngn'] = $ngnNeed > 0 ? (string) round($ngnNeed, 2) : null;
+            if ($ngnNeed > 0) {
+                $solved['receive_ngn_pool'] = $transferNgn > 0 ? $transferNgn : $ngnNeed;
+            }
         }
         if (is_array($koraMeta) && !empty($koraMeta['success'])) {
             $patch['payout_rail'] = 'kora';
             $patch['funding_rail'] = 'kora_wallet';
-            $patch['kora_ngn_amount'] = (float) ($koraMeta['ngn_amount'] ?? 0);
-            $patch['kora_dest_amount'] = (float) ($koraMeta['dest_amount'] ?? $targetNgn);
+            $patch['kora_ngn_amount'] = (float) ($koraMeta['ngn_on_kora'] ?? $koraMeta['ngn_amount'] ?? 0);
+            $patch['kora_transfer_ngn'] = (float) ($koraMeta['transfer_to_kora_ngn'] ?? 0);
+            $patch['kora_dest_amount'] = (float) ($koraMeta['target_dest'] ?? $koraMeta['dest_amount'] ?? $targetNgn);
+            $patch['kora_dest_gross'] = (float) ($koraMeta['dest_gross'] ?? $patch['kora_dest_amount']);
+            $patch['kora_payout_fee_dest'] = (float) ($koraMeta['kora_payout_fee_dest'] ?? 0);
+            $patch['kora_deposit_fee_ngn'] = (float) ($koraMeta['deposit_fee_ngn'] ?? 0);
+            $patch['kora_sendra_fee_ngn'] = (float) ($koraMeta['sendra_fee_ngn'] ?? 0);
+            $patch['kora_centiiv_disburse_fee_ngn'] = (float) ($koraMeta['centiiv_disburse_fee_ngn'] ?? 0);
             $patch['kora_rate'] = (float) ($koraMeta['rate'] ?? 0);
             $patch['kora_rate_reference'] = (string) ($koraMeta['rate_reference'] ?? '');
             $patch['sendra_intermediary_payout'] = '1';
-            $patch['sendra_requested_ngn'] = (string) round((float) ($koraMeta['ngn_amount'] ?? 0), 2);
+            $patch['sendra_requested_ngn'] = (string) round((float) ($koraMeta['ngn_on_kora'] ?? $koraMeta['ngn_amount'] ?? 0), 2);
+            $fee = (float) ($koraMeta['kora_payout_fee_dest'] ?? 0);
+            if ($fee > 0) {
+                $destCcy = (string) ($koraMeta['dest_currency'] ?? $fiat);
+                $symFee = \AptosV2\Support\KoraCorridorCatalog::currencySymbol($destCcy);
+                $patch['fee_hint'] = 'Recipient gets '
+                    . $symFee . number_format((float) $patch['kora_dest_amount'], 2, '.', ',')
+                    . ' exact · ' . $symFee . number_format($fee, 2, '.', ',')
+                    . ' payout fee included in your pay-in';
+            }
         }
         if (!empty($solved['sendra_quoted_receive_ngn'])) {
             $patch['sendra_quoted_receive_ngn'] = $solved['sendra_quoted_receive_ngn'];

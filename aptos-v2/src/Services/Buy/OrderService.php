@@ -457,7 +457,10 @@ final class OrderService
         if ($centiivUsdc > 0) {
             $meta['centiiv_usdc'] = $centiivUsdc;
             $meta['centiiv_crypto_received'] = $centiivUsdc;
-            $meta['centiiv_crypto_asset'] = 'USDC';
+            $destForAsset = strtolower((string) ($ctx['dest_chain'] ?? $meta['dest_chain'] ?? ''));
+            $meta['centiiv_crypto_asset'] = $destForAsset === 'solana'
+                ? strtoupper((string) ($ctx['asset'] ?? 'USDC'))
+                : 'USDC';
         }
 
         $recv = trim((string) ($ctx['receive_crypto_display'] ?? ''));
@@ -512,8 +515,13 @@ final class OrderService
     private function formatBuyOrderFailure(string $err, array $ctx): string
     {
         $destChain = strtolower((string) ($ctx['dest_chain'] ?? ''));
+        if ($err === 'oneclick_maintenance') {
+            return \App\Services\SendraAptosRamp::oneClickPauseMessage();
+        }
         if ($err === 'missing_solana_destination') {
-            return "❌ We need a Solana address to send USDC to.\n\nPaste it again, or buy to *Aptos* / *Stellar* instead.";
+            $solAsset = strtoupper((string) ($ctx['asset'] ?? 'USDC'));
+
+            return "❌ We need a Solana address to send {$solAsset} to.\n\nPaste it again, or buy to *Aptos* / *Stellar* instead.";
         }
         $looksLikeClassicGOnly = preg_match('/valid stellar public key|must be a g\.|g\.\.\. address/i', $err) === 1;
         if ($destChain === 'stellar' && $looksLikeClassicGOnly) {

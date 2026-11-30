@@ -245,7 +245,7 @@ Reuse where possible:
 
 ---
 
-## Related code (live tree: `app/`)
+## Related code (live tree is `wallet/`)
 
 | Path | Role |
 |------|------|
@@ -263,4 +263,4 @@ Reuse where possible:
 | `aptos-v2/src/Steps/Swap/ExecutionService.php` | Migration gate |
 | `aptos-v2/src/Support/VoucherCreationService.php` | Migration gate |
 
-Edit **`/var/www/sendra/app` only** — `wallet/` and `logistics/` are not served.
+Production serves **`/var/www/sendra/wallet`** (see `/var/www/sendra/AGENTS.md`). Former `app/` is archived under `archive/app-*`.

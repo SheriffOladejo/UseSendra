@@ -126,7 +126,7 @@ final class SendraKycService
         $body .= 'Requirements: ' . $this->tierRequirementsText($requiredTier) . "\n";
         $body .= $this->tierBenefitsText($requiredTier);
         $body .= "\n\nWe only use your information for verification; we do not store your full BVN or NIN (last 4 digits only).\n";
-        $body .= "Your BVN/NIN phone number must match your Sendra WhatsApp number.\n";
+        $body .= "For Tier 1, your NIN phone should match your Sendra WhatsApp number (or complete a live selfie if it does not).\n";
         $body .= "Would you like to start verification now?\n\n";
         $body .= "_After *{$tierName}* is approved you can transact up to ₦{$maxAfter} per transaction._";
 
@@ -146,7 +146,7 @@ final class SendraKycService
     {
         return match ($tier) {
             self::TIER_BVN => 'NIN + Full Name',
-            self::TIER_NIN => 'Tier 1 + BVN + Liveness Check',
+            self::TIER_NIN => 'Tier 1 + BVN (+ liveness if not done at Tier 1)',
             self::TIER_ADDRESS => 'Tier 2 + Proof of Address',
             default => 'Wallet setup',
         };

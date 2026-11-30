@@ -55,7 +55,7 @@ final class SendraBuyRampService
 
         $qBody = [
             'fromAsset' => 'NGN',
-            'toAsset' => $nativeStellar ? \AptosV2\Support\StellarStable::centiivAsset($asset) : 'USDC',
+            'toAsset' => $this->centiivQuoteAsset($asset, $nativeStellar, $directSolana),
             'amount' => $payNgn,
         ];
         if ($nativeArc) {
@@ -81,6 +81,19 @@ final class SendraBuyRampService
             return [
                 'success' => false,
                 'error' => $payNgn < $minNgn ? 'min_ngn' : 'invalid_centiiv_usdc',
+            ] + $this->emptyQuote($payNgn, $asset);
+        }
+
+        if (
+            !$nativeArc
+            && !$nativeStellar
+            && !$directSolana
+            && $this->isOneClickBridgeConfigured()
+            && SendraAptosRamp::oneClickMaintenanceActive()
+        ) {
+            return [
+                'success' => false,
+                'error' => 'oneclick_maintenance',
             ] + $this->emptyQuote($payNgn, $asset);
         }
 
@@ -181,7 +194,7 @@ final class SendraBuyRampService
 
         $probe = $this->centiiv->getQuote([
             'fromAsset' => 'NGN',
-            'toAsset' => $nativeStellar ? \AptosV2\Support\StellarStable::centiivAsset($asset) : 'USDC',
+            'toAsset' => $this->centiivQuoteAsset($asset, $nativeStellar, $directSolana),
             'amount' => $probeNgn,
         ] + ($nativeArc ? ['network' => 'ARC'] : ($nativeStellar ? ['network' => 'STELLAR'] : ($directSolana ? ['network' => 'SOLANA'] : []))));
         if (!$probe['success']) {
@@ -236,6 +249,16 @@ final class SendraBuyRampService
         $oneclickCorrelation = null;
         $destChain = strtolower((string) ($ctx['dest_chain'] ?? 'aptos'));
         $skipOneClick = in_array($destChain, ['stellar', 'solana', 'arc'], true);
+
+        if ($this->isOneClickBridgeConfigured() && !$skipOneClick && SendraAptosRamp::oneClickMaintenanceActive()) {
+            return [
+                'success' => false,
+                'error' => 'oneclick_maintenance',
+                'centiiv_order_id' => null,
+                'bank' => null,
+                'meta' => [],
+            ];
+        }
 
         if ($this->isOneClickBridgeConfigured() && !$skipOneClick) {
             if ($centiivUsdc <= 0) {
@@ -309,9 +332,11 @@ final class SendraBuyRampService
 
         $body = [
             'fromAsset' => 'NGN',
-            'toAsset' => $destChain === 'stellar'
-                ? \AptosV2\Support\StellarStable::centiivAsset($asset)
-                : 'USDC',
+            'toAsset' => $this->centiivQuoteAsset(
+                $asset,
+                $destChain === 'stellar',
+                $destChain === 'solana'
+            ),
             'amount' => $payNgn,
             'description' => $description,
             'metadata' => array_merge([
@@ -575,6 +600,22 @@ final class SendraBuyRampService
     private function stellarUsdcAssetId(): string
     {
         return SendraOfframpBridge::destAssetId();
+    }
+
+    /**
+     * Centiiv toAsset. Stellar USDT is USDT0. Solana USDT is USDT. Other rails quote USDC.
+     */
+    private function centiivQuoteAsset(string $asset, bool $nativeStellar, bool $directSolana): string
+    {
+        $asset = strtoupper(trim($asset));
+        if ($nativeStellar) {
+            return \AptosV2\Support\StellarStable::centiivAsset($asset);
+        }
+        if ($directSolana && $asset === 'USDT') {
+            return 'USDT';
+        }
+
+        return 'USDC';
     }
 
     private function aptosAssetId(string $asset): string

@@ -24,7 +24,7 @@ final class KycVerificationTokenService
         return PinConfirmTokenService::secret();
     }
 
-    public static function issue(string $phone, int $targetTier, int $expiresAt): string
+    public static function issue(string $phone, int $targetTier, int $expiresAt, bool $faceTest = false): string
     {
         $payload = [
             'v' => self::VERSION,
@@ -33,6 +33,9 @@ final class KycVerificationTokenService
             'tier' => max(1, min(3, $targetTier)),
             'exp' => $expiresAt,
         ];
+        if ($faceTest) {
+            $payload['face_test'] = 1;
+        }
 
         $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
         if ($json === false) {
@@ -46,7 +49,7 @@ final class KycVerificationTokenService
     }
 
     /**
-     * @return ?array{phone: string, tier: int, exp: int}
+     * @return ?array{phone: string, tier: int, exp: int, face_test: bool}
      */
     public static function verify(string $token): ?array
     {
@@ -102,13 +105,14 @@ final class KycVerificationTokenService
             'phone' => $phone,
             'tier' => $tier,
             'exp' => $exp,
+            'face_test' => !empty($data['face_test']),
         ];
     }
 
-    public static function buildUrl(string $phone, int $targetTier, int $expiresAt): string
+    public static function buildUrl(string $phone, int $targetTier, int $expiresAt, bool $faceTest = false): string
     {
         $base = V2PinConfirmUrls::publicBaseUrl();
-        $token = self::issue($phone, $targetTier, $expiresAt);
+        $token = self::issue($phone, $targetTier, $expiresAt, $faceTest);
 
         return rtrim($base, '/') . '/kyc-verify.php?token=' . rawurlencode($token);
     }

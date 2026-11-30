@@ -12,6 +12,13 @@ final class StartStep extends AbstractStep
 {
     public function handle(StepContext $ctx): StepResult
     {
+        $hold = \App\Services\SendraTxMonitorService::blockMessage($ctx->db(), $ctx->from);
+        if ($hold !== null) {
+            $this->reply($ctx, $hold);
+
+            return StepResult::complete(['action' => 'activity_hold']);
+        }
+
         if (!self::swapEnabled()) {
             $this->reply(
                 $ctx,

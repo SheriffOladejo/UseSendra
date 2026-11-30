@@ -242,18 +242,37 @@ final class SendraDayaAptosService
         }
 
         $flag = $meta['sendra_intermediary_payout'] ?? null;
-        $requested = (float) ($meta['target_receive_ngn'] ?? $meta['sendra_requested_ngn'] ?? 0);
+        $rail = strtolower(trim((string) ($meta['payout_rail'] ?? ($meta['sell_ctx']['payout_rail'] ?? ''))));
+        $isCorridor = in_array($rail, ['kora', 'korapay', 'boundlesspay'], true);
+        // Prefer explicit NGN request; target_receive_ngn is often dest fiat (GHS/XOF) on MoMo rails.
+        $requested = (float) ($meta['sendra_requested_ngn'] ?? 0);
+        if ($requested <= 0) {
+            $requested = (float) ($meta['kora_ngn_amount'] ?? $meta['boundlesspay_ngn_amount']
+                ?? ($meta['sell_ctx']['kora_ngn_amount'] ?? $meta['sell_ctx']['boundlesspay_ngn_amount'] ?? 0));
+        }
+        if ($requested <= 0 && !$isCorridor) {
+            $requested = (float) ($meta['target_receive_ngn'] ?? 0);
+        }
+        $forcePool = $isCorridor
+            || $flag === '1'
+            || $flag === 1
+            || $flag === true
+            || $flag === 'true';
         $usePool = SendraCentiivRampService::isIntermediaryNgnPayoutEnabled()
-            && $requested > 0
             && $flag !== '0'
             && $flag !== 0
-            && $flag !== false;
+            && $flag !== false
+            && ($forcePool || $requested > 0);
         $destBank = $usePool ? $this->poolDestinationBank() : $this->userDestinationBank($meta);
         if ($destBank === null) {
+            $hint = $isCorridor || $usePool
+                ? '❌ Could not route this MoMo payout through Sendra\'s NGN pool. Try again or email support@usesendra.com'
+                : '❌ Could not map that bank for payout. Try again or email support@usesendra.com';
+
             return [
                 'success' => false,
                 'error' => 'bank_map',
-                'user_message' => '❌ Could not map that bank for payout. Try again or email support@usesendra.com',
+                'user_message' => $hint,
             ];
         }
         if ($usePool) {
@@ -327,8 +346,13 @@ final class SendraDayaAptosService
             'developer_fee_pct' => $feePct,
             'sendra_intermediary_payout' => $usePool ? '1' : '0',
         ];
-        if ($usePool) {
-            $patch['sendra_requested_ngn'] = (string) round((float) ($meta['target_receive_ngn'] ?? 0), 2);
+        if ($usePool && $requested > 0) {
+            $patch['sendra_requested_ngn'] = (string) round($requested, 2);
+        } elseif ($usePool) {
+            $fallback = (float) ($meta['sendra_requested_ngn'] ?? $meta['target_receive_ngn'] ?? 0);
+            if ($fallback > 0) {
+                $patch['sendra_requested_ngn'] = (string) round($fallback, 2);
+            }
         }
 
         return [

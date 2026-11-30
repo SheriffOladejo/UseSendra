@@ -1,6 +1,15 @@
 // src/routes/transactions.ts
 import { Router, Request, Response } from 'express';
-import { Account, Deserializer, Ed25519PrivateKey, SimpleTransaction } from '@aptos-labs/ts-sdk';
+import {
+  Account,
+  AccountAuthenticator,
+  AccountAuthenticatorSingleKey,
+  AnyPublicKey,
+  Deserializer,
+  Ed25519PrivateKey,
+  Hex,
+  SimpleTransaction,
+} from '@aptos-labs/ts-sdk';
 import { aptos } from '../services/aptosClient.js';
 import { decryptKey } from '../services/keyManager.js';
 import { ScriptComposerClient, SmoothSendTransactionSubmitter } from '@smoothsend/sdk';
@@ -876,6 +885,111 @@ router.post('/panora-swap', async (req: Request, res: Response) => {
     });
   } catch (e: any) {
     console.error('[transactions/panora-swap] Error:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+// ─── POST /transactions/submit-passkey ────────────────────────────────────────
+/**
+ * Submit a passkey-signed (WebAuthn / AIP-66) fee-payer transaction via SmoothSend.
+ * Browser builds withFeePayer:true, user Face-ID signs, then POSTs BCS hex here.
+ *
+ * Body:
+ *   transaction_bcs            — hex of SimpleTransaction BCS (withFeePayer)
+ *   sender_authenticator_bcs   — hex of AccountAuthenticator BCS (WebAuthn SingleKey)
+ *   sender_address             — expected sender (must match authenticator pubkey)
+ *   function_name              — optional Move function id for SmoothSend billing / recovery
+ */
+router.post('/submit-passkey', async (req: Request, res: Response) => {
+  const {
+    transaction_bcs,
+    sender_authenticator_bcs,
+    sender_address,
+    function_name,
+  } = req.body ?? {};
+
+  const txnHex = String(transaction_bcs ?? '').trim();
+  const authHex = String(sender_authenticator_bcs ?? '').trim();
+  const senderAddress = String(sender_address ?? '').trim().toLowerCase();
+  const functionName = String(function_name ?? '').trim() || 'passkey_tx';
+
+  if (!txnHex || !authHex || !senderAddress) {
+    res.status(400).json({
+      success: false,
+      error: 'Missing required fields: transaction_bcs, sender_authenticator_bcs, sender_address',
+    });
+    return;
+  }
+
+  try {
+    const txnBytes = Hex.fromHexInput(txnHex).toUint8Array();
+    const authBytes = Hex.fromHexInput(authHex).toUint8Array();
+    const transaction = SimpleTransaction.deserialize(new Deserializer(txnBytes));
+    const senderAuthenticator = AccountAuthenticator.deserialize(new Deserializer(authBytes));
+
+    if (!transaction.feePayerAddress) {
+      res.status(400).json({
+        success: false,
+        error: 'Transaction must be built with withFeePayer: true for SmoothSend sponsorship',
+      });
+      return;
+    }
+
+    // Prefer SingleKey (Ed25519 or secp256r1/WebAuthn). Reject multi-agent blobs.
+    if (!(senderAuthenticator instanceof AccountAuthenticatorSingleKey)) {
+      res.status(400).json({
+        success: false,
+        error: 'sender_authenticator must be AccountAuthenticatorSingleKey (passkey / single key)',
+      });
+      return;
+    }
+
+    const anyPk = (senderAuthenticator as AccountAuthenticatorSingleKey).public_key as AnyPublicKey;
+    // AnyPublicKey.authKey() works for Ed25519 and secp256r1/WebAuthn variants.
+    const derived = anyPk.authKey().derivedAddress().toString().toLowerCase();
+    // Normalize padding so 0x0abc… matches 0xabc…
+    const norm = (a: string) => a.replace(/^0x/, '').replace(/^0+/, '') || '0';
+    if (norm(derived) !== norm(senderAddress)) {
+      res.status(400).json({
+        success: false,
+        error: 'sender_address does not match passkey authenticator public key',
+        derived_address: derived,
+      });
+      return;
+    }
+
+    const txnSender = (transaction.rawTransaction as any)?.sender?.toString?.()?.toLowerCase?.()
+      || String((transaction.rawTransaction as any)?.sender ?? '').toLowerCase();
+    if (txnSender && norm(txnSender) !== norm(senderAddress)) {
+      res.status(400).json({
+        success: false,
+        error: 'transaction sender does not match sender_address',
+      });
+      return;
+    }
+
+    const { hash, recovered } = await submitGaslessWithChainRecovery({
+      transaction,
+      senderAuthenticator,
+      senderAddress,
+      functionName,
+      logTag: '[transactions/submit-passkey]',
+    });
+
+    res.json({
+      success: true,
+      tx_hash: hash,
+      hash,
+      explorer_url: aptosExplorerTxnUrl(hash),
+      submit_mode: 'smoothsend_passkey',
+      recovered_after_submit_error: recovered,
+      function: functionName,
+    });
+  } catch (e: any) {
+    console.error('[transactions/submit-passkey] Error:', e.message);
+    if (e?.stack) {
+      console.error(e.stack);
+    }
     res.status(500).json({ success: false, error: e.message });
   }
 });

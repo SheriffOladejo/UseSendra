@@ -60,7 +60,8 @@ final class BankStep extends AbstractStep
         if (!preg_match('/^(\d{8,15})\s+(.+)$/u', $cleanMsg, $m)) {
             $example = $fiat === 'KES'
                 ? "Use: `0758901726 Mpesa` or `0758901726 KCB`"
-                : "Use: `0123456789 BankName` (10-digit NGN account)";
+                : "Use: `0123456789 BankName` (NGN bank), or MoMo with country code "
+                    . "e.g. `233241234567 MTN` / `22890123456 Moov`";
 
             $this->reply(
                 $ctx,

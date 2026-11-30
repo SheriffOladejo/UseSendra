@@ -103,7 +103,7 @@ final class NetworkStep extends AbstractStep
                 'dest_country' => $country,
                 'xof_mode' => $mode !== '' ? $mode : (($cryptoAmount !== '' && $asset !== '') ? 'crypto_to_momo' : ''),
                 'payout_rail' => $rail,
-                'funding_rail' => $isKora ? 'kora_wallet' : 'boundlesspay_va',
+                'funding_rail' => $isKora ? 'kora_wallet' : 'centiiv_va',
                 'kora_operator_slug' => $slug !== '' ? $slug : null,
             ], ['action' => 'sell_receiver_name_prompt']);
         }

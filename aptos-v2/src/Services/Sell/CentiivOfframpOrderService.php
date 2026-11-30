@@ -141,12 +141,14 @@ final class CentiivOfframpOrderService
         if ($toFiat === '') {
             $toFiat = 'NGN';
         }
+        $rail = strtolower(trim((string) ($sellCtx['payout_rail'] ?? '')));
+        $funding = strtolower(trim((string) ($sellCtx['funding_rail'] ?? '')));
+        // Partner MoMo rails: Centiiv settles USDC→NGN into Sendra pool; partner pays the user.
+        $partnerIntermediary = in_array($rail, ['boundlesspay', 'boundless', 'kora', 'korapay'], true)
+            || in_array($funding, ['boundlesspay_wallet', 'kora_wallet'], true);
 
-        // BoundlessPay XOF must never create Centiiv orders — funding is BoundlessPay VA checkout.
-        if ($toFiat === 'XOF' || strtolower((string) ($sellCtx['payout_rail'] ?? '')) === 'boundlesspay') {
-            throw new \RuntimeException(
-                'BoundlessPay XOF payouts must not open Centiiv conversion orders (use VA checkout funding).'
-            );
+        if ($partnerIntermediary) {
+            $toFiat = 'NGN';
         }
 
         $body = [
@@ -168,8 +170,11 @@ final class CentiivOfframpOrderService
             'metadata' => array_merge([
                 'user_phone' => $from,
                 'source' => 'sendra_whatsapp',
+                'payout_rail' => $rail !== '' ? $rail : null,
+                'funding_rail' => $funding !== '' ? $funding : null,
             ], $extraMetadata),
         ];
+        $body['metadata'] = array_filter($body['metadata'], static fn ($v) => $v !== null && $v !== '');
 
         $lp = trim((string) ($_ENV['SENDRA_CENTIIV_LIQUIDITY_PROVIDER'] ?? getenv('SENDRA_CENTIIV_LIQUIDITY_PROVIDER') ?: ''));
         if ($lp !== '') {
@@ -195,8 +200,21 @@ final class CentiivOfframpOrderService
             $body['webhookUrl'] = $webhookUrl;
         }
 
-        if ($this->pool->isFixedNgnTarget([], $sellCtx)) {
-            $body = $this->pool->applyIntermediaryNgnIfEnabled($body, $sellCtx);
+        if ($partnerIntermediary || $this->pool->isFixedNgnTarget([], $sellCtx)) {
+            $requested = (float) (
+                $sellCtx['boundlesspay_ngn_amount']
+                ?? $sellCtx['kora_ngn_amount']
+                ?? $sellCtx['sendra_requested_ngn']
+                ?? $sellCtx['target_receive_ngn']
+                ?? 0
+            );
+            $poolCtx = $sellCtx;
+            // applyIntermediaryNgnOfframpBody only rewrites when toAsset=NGN + requested NGN.
+            if ($requested > 0) {
+                $poolCtx['target_receive_ngn'] = $requested;
+                $poolCtx['fiat'] = 'NGN';
+            }
+            $body = $this->pool->applyIntermediaryNgnIfEnabled($body, $poolCtx);
         }
 
         return SendraCentiivRampService::enrichOfframpOrderBody($body);

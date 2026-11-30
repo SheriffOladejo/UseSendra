@@ -726,20 +726,27 @@ final class SendraCentiivPayoutReceiptFactory
         }
 
         $fundingRail = strtolower((string) ($pendingMeta['funding_rail'] ?? $sellCtx['funding_rail'] ?? ''));
+        // Wallet conversions (USDC/USDT → MoMo): always size From against crypto, never NGN.
+        $walletCryptoRail = in_array($fundingRail, ['boundlesspay_wallet', 'kora_wallet'], true)
+            || (float) ($sellCtx['crypto_amount'] ?? $pendingMeta['crypto_amount'] ?? 0) >= 0.01;
+        $preferSyntheticUsdc = !$walletCryptoRail && (
+            in_array($fundingRail, ['boundlesspay_va', 'centiiv_va', 'centiiv'], true)
+            || strtoupper((string) ($pendingRow['currency'] ?? '')) === 'NGN'
+        );
         $display = self::resolveUsdcDisplayForNgnCorridor(
             array_merge($sellCtx, $pendingMeta),
             $pendingRow,
             $ngnLeg,
             $xofAmt,
             $fiatCurrency,
-            $fundingRail === 'boundlesspay_va' || strtoupper((string) ($pendingRow['currency'] ?? '')) === 'NGN'
+            $preferSyntheticUsdc
         );
         $asset = $display['asset'];
         $crypto = $display['amount'];
         $conversionRate = $display['conversion_rate'];
 
         $feeFields = self::resolveReceiptTransactionFee([
-            'centiiv_crypto_received' => $fundingRail === 'boundlesspay_va' ? null : $crypto,
+            'centiiv_crypto_received' => in_array($fundingRail, ['boundlesspay_va', 'centiiv_va', 'centiiv'], true) ? null : $crypto,
             'centiiv_crypto_asset' => $asset,
         ], [], $crypto !== null && $crypto > 0 && $ngnLeg !== null && $ngnLeg > 0 && $asset !== 'NGN'
             ? ($ngnLeg / $crypto) : null);
@@ -785,13 +792,14 @@ final class SendraCentiivPayoutReceiptFactory
             $bank = 'Mobile Money (' . $country . ')';
         }
 
-        $ref = (string) (
+        $refRaw = (string) (
             $transfer['reference']
             ?? $pendingMeta['boundlesspay_reference']
             ?? $transfer['id']
             ?? '—'
         );
-        $txId = (string) ($transfer['id'] ?? $ref);
+        $ref = self::sanitizePublicPayoutReference($refRaw);
+        $txId = self::sanitizePublicPayoutReference((string) ($transfer['id'] ?? $refRaw));
         $completedRaw = (string) ($transfer['updated_at'] ?? $transfer['created_at'] ?? '');
 
         return [
@@ -969,13 +977,14 @@ final class SendraCentiivPayoutReceiptFactory
             $bank = trim($bank . ' (' . $country . ')');
         }
 
-        $ref = (string) (
+        $refRaw = (string) (
             $koraResult['transfer_reference']
             ?? $pendingMeta['kora_disburse_reference']
             ?? '—'
         );
+        $ref = self::sanitizePublicPayoutReference($refRaw);
         $disb = is_array($koraResult['disburse'] ?? null) ? $koraResult['disburse'] : [];
-        $txId = (string) ($disb['reference'] ?? $disb['id'] ?? $ref);
+        $txId = self::sanitizePublicPayoutReference((string) ($disb['reference'] ?? $disb['id'] ?? $refRaw));
 
         return [
             'recipient' => $name,
@@ -1925,7 +1934,50 @@ final class SendraCentiivPayoutReceiptFactory
             return $m[1];
         }
 
-        return $value;
+        return self::sanitizePublicPayoutReference($value);
+    }
+
+    /**
+     * Strip provider / brand tokens from payout refs shown on receipts
+     * (SENDRA-KORA-…, SENDRA-BP-…, BoundlessPay, etc.).
+     */
+    public static function sanitizePublicPayoutReference(string $value): string
+    {
+        $value = trim($value);
+        if ($value === '' || $value === '—') {
+            return '—';
+        }
+
+        // Peel known brand prefixes (order matters: longest first).
+        $prefixes = [
+            'SENDRA-KORA-ZA-',
+            'SENDRA-KORA-',
+            'SENDRA-BOUNDLESSPAY-',
+            'SENDRA-BOUNDLESS-',
+            'SENDRA-BP-',
+            'SENDRA-ZA-',
+            'SENDRA-',
+            'KORA-ZA-',
+            'KORA-',
+            'BOUNDLESSPAY-',
+            'BOUNDLESS-',
+            'BP-',
+        ];
+        $upper = strtoupper($value);
+        foreach ($prefixes as $prefix) {
+            $p = strtoupper($prefix);
+            if (str_starts_with($upper, $p)) {
+                $value = substr($value, strlen($prefix));
+                $upper = strtoupper($value);
+                break;
+            }
+        }
+
+        // Drop leftover brand words if they somehow remain mid-string.
+        $value = preg_replace('/\b(SENDRA|KORA|KORAPAY|BOUNDLESSPAY|BOUNDLESS)\b[-_]*/i', '', $value) ?? $value;
+        $value = preg_replace('/^[-_]+|[-_]+$/', '', trim($value)) ?? trim($value);
+
+        return $value !== '' ? $value : '—';
     }
 
     private static function extractRemarkTransferReference(string $remark): ?string
@@ -2006,6 +2058,16 @@ final class SendraCentiivPayoutReceiptFactory
             }
 
             return $env !== '' ? $env : self::BOUNDLESSPAY_OFFRAMP_SENDER_NAME;
+        }
+
+        if ($rail === 'kora' || $rail === 'korapay') {
+            $env = trim((string) ($_ENV['SENDRA_RECEIPT_KORA_SENDER_LABEL'] ?? getenv('SENDRA_RECEIPT_KORA_SENDER_LABEL') ?: ''));
+            if ($env === '') {
+                $env = trim((string) ($_ENV['SENDRA_RECEIPT_OFFRAMP_SENDER_LABEL'] ?? getenv('SENDRA_RECEIPT_OFFRAMP_SENDER_LABEL') ?: ''));
+            }
+
+            // No partner brand on MoMo receipts — UseSendra only.
+            return $env !== '' ? $env : 'UseSendra LTD';
         }
 
         if ($isIntermediaryPayout) {

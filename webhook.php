@@ -394,13 +394,12 @@ function handleDepositNotification($data, $whatsappService) {
             // Use INSERT ... ON DUPLICATE KEY UPDATE with a no-op update
             // so duplicate tx_hash from the sender's 'out' record doesn't block this 'in' record.
             // The unique key must be (tx_hash, direction) — see migration note below.
-            $chain = \AptosV2\Support\ChainNetwork::resolve(null, (string) $explorerUrl);
             $stmt = $db->prepare("
                 INSERT INTO transaction_history
-                    (id, user_phone, direction, amount, currency, chain, status,
+                    (id, user_phone, direction, amount, currency, status,
                      aptos_address, counterparty, tx_hash, explorer_url, created_at)
                 VALUES
-                    (:id, :user_phone, 'in', :amount, :currency, :chain, 'confirmed',
+                    (:id, :user_phone, 'in', :amount, :currency, 'confirmed',
                      :aptos_address, :counterparty, :tx_hash, :explorer_url, NOW())
                 ON DUPLICATE KEY UPDATE id = id
             ");
@@ -409,7 +408,6 @@ function handleDepositNotification($data, $whatsappService) {
                 'user_phone'   => $phoneNumber,
                 'amount'       => $amount,
                 'currency'     => $currency,
-                'chain'        => $chain,
                 'aptos_address'=> $walletAddress,
                 'counterparty' => $senderAddress,
                 'tx_hash'      => $txHash,

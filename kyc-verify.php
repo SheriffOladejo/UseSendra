@@ -189,7 +189,9 @@ if (isset($_GET['api']) && $_SERVER['REQUEST_METHOD'] === 'POST') {
             (string) ($_POST['nin'] ?? ''),
             (string) ($_POST['full_name'] ?? ''),
             (string) ($_POST['source_of_wealth'] ?? ''),
-            $proofFile
+            $proofFile,
+            (string) ($_POST['image'] ?? ''),
+            !empty($claims['face_test'])
         );
         jsonResponse($result, $result['ok'] ? 200 : 422);
     }
@@ -239,20 +241,23 @@ if (!is_array($user)) {
 }
 
 $currentTier = $kycService->getUserTier($user);
-$targetTier = max((int) $claims['tier'], $kycService->nextTierToVerify($user));
+$faceTest = !empty($claims['face_test']);
+$targetTier = $faceTest
+    ? max(SendraKycService::TIER_BVN, min(SendraKycService::TIER_ADDRESS, (int) $claims['tier']))
+    : max((int) $claims['tier'], $kycService->nextTierToVerify($user));
 $targetTier = min(SendraKycService::TIER_ADDRESS, max(SendraKycService::TIER_BVN, $targetTier));
 
 $tierLabel = $kycService->tierLabel($targetTier);
 $waUrl = PinConfirmTokenService::whatsappChatUrl();
 
 $stepHtml = match ($targetTier) {
-    SendraKycService::TIER_BVN => renderTier1Form($token),
+    SendraKycService::TIER_BVN => renderTier1Form($token, $faceTest),
     SendraKycService::TIER_NIN => renderTier2Form($token, $user),
     SendraKycService::TIER_ADDRESS => renderTier3Form($token, $user),
     default => '<p>Your account is already verified for this tier.</p>',
 };
 
-if ($currentTier >= $targetTier) {
+if ($currentTier >= $targetTier && !$faceTest) {
     renderPage(
         'Already verified',
         '<h2>Already verified</h2>'
@@ -269,7 +274,7 @@ renderPage(
     . $stepHtml
 );
 
-function renderTier1Form(string $token): string
+function renderTier1Form(string $token, bool $faceTest = false): string
 {
     $sources = SendraKycVerificationService::sourceOfWealthOptions();
     ob_start();
@@ -296,7 +301,9 @@ function renderTier1Form(string $token): string
             <button type="button" class="btn" id="sow-continue">Continue</button>
         </div>
         <div id="nin-step" class="hidden">
-            <p class="hint">Your NIN phone number must match the WhatsApp number you use on Sendra.</p>
+            <p class="hint"><?= $faceTest
+                ? 'This is a face-match test link. After NIN + name check, you will take a live selfie to match your NIN photo.'
+                : 'Your NIN phone number should match the WhatsApp number you use on Sendra. If it does not, we will ask for a live selfie.' ?></p>
             <div class="field">
                 <label for="full_name">Full legal name (as on NIN)</label>
                 <input id="full_name" name="full_name" autocomplete="name" placeholder="e.g. Adaobi Chioma Okonkwo">
@@ -310,24 +317,85 @@ function renderTier1Form(string $token): string
             <button type="button" class="btn secondary" id="sow-back">Back</button>
             <button type="submit" class="btn" id="submit-btn">Submit Tier 1</button>
         </div>
+        <div id="face-step" class="hidden">
+            <p class="hint" id="face-hint">Your NIN phone does not match WhatsApp. Use your front camera only — gallery uploads are not allowed.</p>
+            <div class="camera-box" id="camera-box">
+                <video id="video" playsinline autoplay muted></video>
+                <img id="preview" class="captured" alt="Captured face">
+            </div>
+            <button type="button" class="btn secondary" id="start-camera">Open camera</button>
+            <button type="button" class="btn secondary hidden" id="retake">Retake photo</button>
+            <button type="button" class="btn hidden" id="capture">Capture photo</button>
+            <div id="msg-face" class="hidden"></div>
+            <button type="button" class="btn secondary" id="face-back">Back</button>
+            <button type="button" class="btn hidden" id="submit-face">Submit selfie</button>
+        </div>
     </form>
     <script>
     (function () {
         const form = document.getElementById('kyc-form');
         const sowStep = document.getElementById('sow-step');
         const ninStep = document.getElementById('nin-step');
+        const faceStep = document.getElementById('face-step');
         const source = document.getElementById('source_of_wealth');
         const proof = document.getElementById('sow_proof');
         const fullName = document.getElementById('full_name');
         const nin = document.getElementById('nin');
         const msgSow = document.getElementById('msg-sow');
         const msg = document.getElementById('msg');
+        const msgFace = document.getElementById('msg-face');
+        const faceHint = document.getElementById('face-hint');
         const btn = document.getElementById('submit-btn');
+        const submitFace = document.getElementById('submit-face');
+        const video = document.getElementById('video');
+        const preview = document.getElementById('preview');
+        const box = document.getElementById('camera-box');
+        const startBtn = document.getElementById('start-camera');
+        const captureBtn = document.getElementById('capture');
+        const retakeBtn = document.getElementById('retake');
+        let stream = null;
+        let captured = '';
 
         function showMsg(el, text, ok) {
             el.className = 'alert ' + (ok ? 'alert-success' : 'alert-error');
             el.textContent = text;
             el.classList.remove('hidden');
+        }
+
+        function stopCamera() {
+            if (stream) {
+                stream.getTracks().forEach(function (t) { t.stop(); });
+                stream = null;
+            }
+        }
+
+        async function startCamera() {
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } },
+                    audio: false
+                });
+                video.srcObject = stream;
+                startBtn.classList.add('hidden');
+                captureBtn.classList.remove('hidden');
+            } catch (e) {
+                showMsg(msgFace, 'Camera access is required for liveness. Allow camera permission and try again.', false);
+            }
+        }
+
+        function showFaceStep(message) {
+            if (message) {
+                faceHint.textContent = message;
+            }
+            ninStep.classList.add('hidden');
+            faceStep.classList.remove('hidden');
+            captured = '';
+            box.classList.remove('has-capture');
+            retakeBtn.classList.add('hidden');
+            submitFace.classList.add('hidden');
+            captureBtn.classList.add('hidden');
+            startBtn.classList.remove('hidden');
+            msgFace.classList.add('hidden');
         }
 
         document.getElementById('sow-continue').addEventListener('click', function () {
@@ -349,111 +417,12 @@ function renderTier1Form(string $token): string
             sowStep.classList.remove('hidden');
         });
 
-        form.addEventListener('submit', async function (e) {
-            e.preventDefault();
-            if (!fullName.value.trim()) {
-                showMsg(msg, 'Enter your full legal name first.', false);
-                return;
-            }
-            if (!/^[0-9]{11}$/.test(nin.value.trim())) {
-                showMsg(msg, 'Enter your 11-digit NIN.', false);
-                return;
-            }
-            btn.disabled = true;
-            const body = new FormData(form);
-            body.append('action', 'tier1');
-            try {
-                const res = await fetch('?api=1', { method: 'POST', body });
-                const data = await res.json();
-                if (data.ok) {
-                    showMsg(msg, 'Tier 1 verified! Returning to WhatsApp…', true);
-                    setTimeout(function () { window.location.href = <?= json_encode(PinConfirmTokenService::whatsappChatUrl()) ?>; }, 2000);
-                } else {
-                    showMsg(msg, data.error || 'Verification failed.', false);
-                    btn.disabled = false;
-                }
-            } catch (err) {
-                showMsg(msg, 'Network error. Try again.', false);
-                btn.disabled = false;
-            }
+        document.getElementById('face-back').addEventListener('click', function () {
+            stopCamera();
+            faceStep.classList.add('hidden');
+            ninStep.classList.remove('hidden');
+            btn.disabled = false;
         });
-    })();
-    </script>
-    <?php
-    return (string) ob_get_clean();
-}
-
-function renderTier2Form(string $token, array $user): string
-{
-    $hasNin = !empty($user['nin_last4']) || !empty($user['nin']);
-    $hasBvn = !empty($user['bvn_last4']) || !empty($user['bvn']);
-
-    if ($hasBvn && !$hasNin) {
-        return renderTier2NinLegacyForm($token);
-    }
-
-    return renderTier2BvnLivenessForm($token);
-}
-
-function renderTier2BvnLivenessForm(string $token): string
-{
-    ob_start();
-    ?>
-    <div class="steps"><div class="step-dot done"></div><div class="step-dot active"></div><div class="step-dot"></div></div>
-    <p class="hint">Your BVN phone number must match your Sendra WhatsApp number. Use your front camera only — gallery uploads are not allowed.</p>
-    <div class="field">
-        <label for="bvn">BVN (11 digits)</label>
-        <input id="bvn" inputmode="numeric" pattern="[0-9]{11}" maxlength="11" required autocomplete="off">
-    </div>
-    <div class="camera-box" id="camera-box">
-        <video id="video" playsinline autoplay muted></video>
-        <img id="preview" class="captured" alt="Captured face">
-    </div>
-    <button type="button" class="btn secondary" id="start-camera">Open camera</button>
-    <button type="button" class="btn secondary hidden" id="retake">Retake photo</button>
-    <button type="button" class="btn hidden" id="capture">Capture photo</button>
-    <input type="hidden" id="token" value="<?= h($token) ?>">
-    <div id="msg" class="hidden"></div>
-    <button type="button" class="btn hidden" id="submit-tier2">Submit Tier 2</button>
-    <script>
-    (function () {
-        const video = document.getElementById('video');
-        const preview = document.getElementById('preview');
-        const box = document.getElementById('camera-box');
-        const startBtn = document.getElementById('start-camera');
-        const captureBtn = document.getElementById('capture');
-        const retakeBtn = document.getElementById('retake');
-        const submitBtn = document.getElementById('submit-tier2');
-        const msg = document.getElementById('msg');
-        let stream = null;
-        let captured = '';
-
-        function showMsg(text, ok) {
-            msg.className = 'alert ' + (ok ? 'alert-success' : 'alert-error');
-            msg.textContent = text;
-            msg.classList.remove('hidden');
-        }
-
-        async function startCamera() {
-            try {
-                stream = await navigator.mediaDevices.getUserMedia({
-                    video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } },
-                    audio: false
-                });
-                video.srcObject = stream;
-                startBtn.classList.add('hidden');
-                captureBtn.classList.remove('hidden');
-            } catch (e) {
-                showMsg('Camera access is required for liveness. Allow camera permission and try again.', false);
-            }
-        }
-
-        function stopCamera() {
-            if (stream) {
-                stream.getTracks().forEach(function (t) { t.stop(); });
-                stream = null;
-            }
-        }
 
         startBtn.addEventListener('click', startCamera);
 
@@ -468,24 +437,132 @@ function renderTier2BvnLivenessForm(string $token): string
             stopCamera();
             captureBtn.classList.add('hidden');
             retakeBtn.classList.remove('hidden');
-            submitBtn.classList.remove('hidden');
+            submitFace.classList.remove('hidden');
         });
 
         retakeBtn.addEventListener('click', function () {
             captured = '';
             box.classList.remove('has-capture');
             retakeBtn.classList.add('hidden');
-            submitBtn.classList.add('hidden');
+            submitFace.classList.add('hidden');
             startCamera();
         });
 
-        submitBtn.addEventListener('click', async function () {
+        async function submitTier1(withFace) {
+            if (!fullName.value.trim()) {
+                showMsg(msg, 'Enter your full legal name first.', false);
+                return;
+            }
+            if (!/^[0-9]{11}$/.test(nin.value.trim())) {
+                showMsg(msg, 'Enter your 11-digit NIN.', false);
+                return;
+            }
+            if (withFace && !captured) {
+                showMsg(msgFace, 'Capture a live photo first.', false);
+                return;
+            }
+
+            const activeBtn = withFace ? submitFace : btn;
+            activeBtn.disabled = true;
+            const body = new FormData(form);
+            body.append('action', 'tier1');
+            if (withFace) {
+                body.append('image', captured);
+            }
+            try {
+                const res = await fetch('?api=1', { method: 'POST', body });
+                const data = await res.json();
+                if (data.ok) {
+                    const el = withFace ? msgFace : msg;
+                    showMsg(el, 'Tier 1 verified! Returning to WhatsApp…', true);
+                    setTimeout(function () { window.location.href = <?= json_encode(PinConfirmTokenService::whatsappChatUrl()) ?>; }, 2000);
+                    return;
+                }
+                if (data.requires_face) {
+                    showFaceStep(data.error || '');
+                    btn.disabled = false;
+                    return;
+                }
+                showMsg(withFace ? msgFace : msg, data.error || 'Verification failed.', false);
+                activeBtn.disabled = false;
+            } catch (err) {
+                showMsg(withFace ? msgFace : msg, 'Network error. Try again.', false);
+                activeBtn.disabled = false;
+            }
+        }
+
+        form.addEventListener('submit', async function (e) {
+            e.preventDefault();
+            await submitTier1(false);
+        });
+
+        submitFace.addEventListener('click', async function () {
+            await submitTier1(true);
+        });
+    })();
+    </script>
+    <?php
+    return (string) ob_get_clean();
+}
+
+function renderTier2Form(string $token, array $user): string
+{
+    $hasNin = !empty($user['nin_last4']) || !empty($user['nin']);
+    $hasBvn = !empty($user['bvn_last4']) || !empty($user['bvn']);
+    $livenessDone = !empty($user['liveness_verified']);
+
+    if ($hasBvn && !$hasNin) {
+        return renderTier2NinLegacyForm($token, $livenessDone);
+    }
+
+    return renderTier2BvnLivenessForm($token, $livenessDone);
+}
+
+function renderTier2BvnLivenessForm(string $token, bool $livenessDone = false): string
+{
+    ob_start();
+    ?>
+    <div class="steps"><div class="step-dot done"></div><div class="step-dot active"></div><div class="step-dot"></div></div>
+    <p class="hint"><?= $livenessDone
+        ? 'Enter your BVN. Your name on BVN must match Tier 1. Liveness was already completed at Tier 1.'
+        : 'Enter your BVN and take a live selfie. Your name on BVN must match Tier 1. Use your front camera only — gallery uploads are not allowed.' ?></p>
+    <div class="field">
+        <label for="bvn">BVN (11 digits)</label>
+        <input id="bvn" inputmode="numeric" pattern="[0-9]{11}" maxlength="11" required autocomplete="off">
+    </div>
+    <?php if (!$livenessDone): ?>
+    <div class="camera-box" id="camera-box">
+        <video id="video" playsinline autoplay muted></video>
+        <img id="preview" class="captured" alt="Captured face">
+    </div>
+    <button type="button" class="btn secondary" id="start-camera">Open camera</button>
+    <button type="button" class="btn secondary hidden" id="retake">Retake photo</button>
+    <button type="button" class="btn hidden" id="capture">Capture photo</button>
+    <?php endif; ?>
+    <input type="hidden" id="token" value="<?= h($token) ?>">
+    <div id="msg" class="hidden"></div>
+    <button type="button" class="btn<?= $livenessDone ? '' : ' hidden' ?>" id="submit-tier2">Submit Tier 2</button>
+    <script>
+    (function () {
+        const livenessDone = <?= $livenessDone ? 'true' : 'false' ?>;
+        const submitBtn = document.getElementById('submit-tier2');
+        const msg = document.getElementById('msg');
+        let stream = null;
+        let captured = '';
+
+        function showMsg(text, ok) {
+            msg.className = 'alert ' + (ok ? 'alert-success' : 'alert-error');
+            msg.textContent = text;
+            msg.classList.remove('hidden');
+        }
+
+        async function submitTier2() {
             const bvn = document.getElementById('bvn').value.replace(/\D/g, '');
             if (bvn.length !== 11) {
                 showMsg('Enter a valid 11-digit BVN.', false);
                 return;
             }
-            if (!captured) {
+            if (!livenessDone && !captured) {
                 showMsg('Capture a live photo first.', false);
                 return;
             }
@@ -494,7 +571,9 @@ function renderTier2BvnLivenessForm(string $token): string
             body.append('action', 'tier2');
             body.append('token', document.getElementById('token').value);
             body.append('bvn', bvn);
-            body.append('image', captured);
+            if (captured) {
+                body.append('image', captured);
+            }
             try {
                 const res = await fetch('?api=1', { method: 'POST', body });
                 const data = await res.json();
@@ -509,19 +588,77 @@ function renderTier2BvnLivenessForm(string $token): string
                 showMsg('Network error. Try again.', false);
                 submitBtn.disabled = false;
             }
-        });
+        }
+
+        if (!livenessDone) {
+            const video = document.getElementById('video');
+            const preview = document.getElementById('preview');
+            const box = document.getElementById('camera-box');
+            const startBtn = document.getElementById('start-camera');
+            const captureBtn = document.getElementById('capture');
+            const retakeBtn = document.getElementById('retake');
+
+            async function startCamera() {
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } },
+                        audio: false
+                    });
+                    video.srcObject = stream;
+                    startBtn.classList.add('hidden');
+                    captureBtn.classList.remove('hidden');
+                } catch (e) {
+                    showMsg('Camera access is required for liveness. Allow camera permission and try again.', false);
+                }
+            }
+
+            function stopCamera() {
+                if (stream) {
+                    stream.getTracks().forEach(function (t) { t.stop(); });
+                    stream = null;
+                }
+            }
+
+            startBtn.addEventListener('click', startCamera);
+
+            captureBtn.addEventListener('click', function () {
+                const canvas = document.createElement('canvas');
+                canvas.width = video.videoWidth || 720;
+                canvas.height = video.videoHeight || 960;
+                canvas.getContext('2d').drawImage(video, 0, 0);
+                captured = canvas.toDataURL('image/jpeg', 0.88);
+                preview.src = captured;
+                box.classList.add('has-capture');
+                stopCamera();
+                captureBtn.classList.add('hidden');
+                retakeBtn.classList.remove('hidden');
+                submitBtn.classList.remove('hidden');
+            });
+
+            retakeBtn.addEventListener('click', function () {
+                captured = '';
+                box.classList.remove('has-capture');
+                retakeBtn.classList.add('hidden');
+                submitBtn.classList.add('hidden');
+                startCamera();
+            });
+        }
+
+        submitBtn.addEventListener('click', submitTier2);
     })();
     </script>
     <?php
     return (string) ob_get_clean();
 }
 
-function renderTier2NinLegacyForm(string $token): string
+function renderTier2NinLegacyForm(string $token, bool $livenessDone = false): string
 {
     ob_start();
     ?>
     <div class="steps"><div class="step-dot done"></div><div class="step-dot active"></div><div class="step-dot"></div></div>
-    <p class="hint">Your NIN phone number must match your Sendra WhatsApp number. Use your front camera only — gallery uploads are not allowed.</p>
+    <p class="hint"><?= $livenessDone
+        ? 'Enter your NIN and take a selfie for face match. Liveness was already completed at Tier 1 — gallery uploads are still not allowed.'
+        : 'Enter your NIN and take a live selfie. Your name on NIN must match Tier 1. Use your front camera only — gallery uploads are not allowed.' ?></p>
     <div class="field">
         <label for="nin">NIN (11 digits)</label>
         <input id="nin" inputmode="numeric" pattern="[0-9]{11}" maxlength="11" required autocomplete="off">

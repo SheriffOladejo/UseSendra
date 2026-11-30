@@ -1677,6 +1677,8 @@ final class SendraCentiivRampService
         return match ($fiat) {
             'KES' => 'KSh ',
             'GHS' => 'GH₵',
+            'TZS' => 'TSh ',
+            'EGP' => 'E£',
             'XOF', 'XAF' => 'CFA ',
             default => '₦',
         };

@@ -30,7 +30,7 @@ final class XofCorridorCatalog
                 'flag' => '🇧🇯',
                 'dial' => '229',
                 'currency' => 'XOF',
-                'transfer_method' => 'MobileMoney:XOF',
+                'transfer_method' => 'mobile_money:XOF',
                 'networks' => [
                     // Do not alias bare "momo" → MTN (generic MoMo guess must still ask network).
                     ['code' => 'MTN', 'label' => 'MTN', 'aliases' => ['mtn', 'mtn momo']],
@@ -42,7 +42,7 @@ final class XofCorridorCatalog
                 'flag' => '🇹🇬',
                 'dial' => '228',
                 'currency' => 'XOF',
-                'transfer_method' => 'MobileMoney:XOF',
+                'transfer_method' => 'mobile_money:XOF',
                 'networks' => [
                     ['code' => 'TMONEY', 'label' => 'TMoney', 'aliases' => ['tmoney', 't-money', 'togocom', 'tmoney momo']],
                     ['code' => 'MOOV', 'label' => 'Moov', 'aliases' => ['moov', 'flooz', 'moov momo']],
@@ -54,7 +54,7 @@ final class XofCorridorCatalog
                 'flag' => '🇨🇮',
                 'dial' => '225',
                 'currency' => 'XOF',
-                'transfer_method' => 'MobileMoney:XOF',
+                'transfer_method' => 'mobile_money:XOF',
                 'networks' => [
                     ['code' => 'MTN', 'label' => 'MTN', 'aliases' => ['mtn', 'mtn momo']],
                     ['code' => 'ORANGE', 'label' => 'Orange', 'aliases' => ['orange', 'orange momo', 'orange money']],
@@ -67,7 +67,7 @@ final class XofCorridorCatalog
                 'flag' => '🇸🇳',
                 'dial' => '221',
                 'currency' => 'XOF',
-                'transfer_method' => 'MobileMoney:XOF',
+                'transfer_method' => 'mobile_money:XOF',
                 'networks' => [
                     ['code' => 'ORANGE', 'label' => 'Orange', 'aliases' => ['orange', 'orange momo', 'orange money']],
                     ['code' => 'WAVE', 'label' => 'Wave', 'aliases' => ['wave', 'wave momo']],
@@ -80,7 +80,7 @@ final class XofCorridorCatalog
                 'flag' => '🇲🇱',
                 'dial' => '223',
                 'currency' => 'XOF',
-                'transfer_method' => 'MobileMoney:XOF',
+                'transfer_method' => 'mobile_money:XOF',
                 'networks' => [
                     ['code' => 'ORANGE', 'label' => 'Orange', 'aliases' => ['orange', 'orange momo', 'orange money']],
                     ['code' => 'MOOV', 'label' => 'Moov', 'aliases' => ['moov', 'flooz', 'moov momo']],

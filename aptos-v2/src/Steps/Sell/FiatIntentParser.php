@@ -285,6 +285,7 @@ final class FiatIntentParser
         foreach ([
             'mtn', 'vodafone', 'telecel', 'airtel', 'tigo', 'mpesa', 'm-pesa', 'safaricom',
             'equitel', 'orange', 'moov', 'wave', 't-kash', 'tkash', 'halopesa', 'momo',
+            'vodacom', 'yas', 'etisalat', 'aman',
         ] as $net) {
             if ($g === $net || str_contains($g, $net)) {
                 return true;

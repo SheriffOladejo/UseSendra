@@ -58,4 +58,12 @@ final class SendraKycPhoneMatcher
         return 'The phone number on your ID record does not match your Sendra WhatsApp number. '
             . 'Use the same phone linked to your BVN/NIN, or contact support@usesendra.com.';
     }
+
+    public function faceFallbackMessage(string $idLabel = 'NIN'): string
+    {
+        $label = strtoupper(trim($idLabel)) === 'BVN' ? 'BVN' : 'NIN';
+
+        return "The phone on your {$label} does not match your Sendra WhatsApp number. "
+            . "Take a live selfie so we can confirm you are the {$label} holder.";
+    }
 }

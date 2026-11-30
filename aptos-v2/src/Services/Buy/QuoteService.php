@@ -46,6 +46,12 @@ final class QuoteService
         $aptos = (string) (\AptosV2\Support\AptosAddress::activeFromUser($userRow) ?? '');
         $jobs = $this->quoteJobs();
 
+        if ($destChain === 'aptos' && \App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+            $this->whatsapp->sendMessage($from, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+            return ['outcome' => 'complete', 'meta' => ['action' => 'buy_aptos_oneclick_paused']];
+        }
+
         if ($destChain === 'stellar' || $destChain === 'solana' || $destChain === 'arc') {
             return $quoteMode === 'crypto_target' && $targetCrypto !== null
                 ? $this->applySyncCrypto($from, $userRow, $targetCrypto, $asset, $buySvc, $destChain, $solanaDestination)
@@ -380,9 +386,9 @@ final class QuoteService
             $short = $solanaDestination !== null && $solanaDestination !== ''
                 ? $this->shortSolana($solanaDestination)
                 : 'the address you pasted';
-            $bridgeNote = "\n\nAfter you pay Naira, Sendra sends USDC on *Solana* to `{$short}`.\nSendra does not hold a Solana wallet for you.";
+            $bridgeNote = "\n\nAfter you pay Naira, Sendra sends {$asset} on *Solana* to `{$short}`.\nSendra does not hold a Solana wallet for you.";
         } elseif ($destChain === 'stellar') {
-            $bridgeNote = "\n\nCrypto is paid to Sendra on Stellar with *your unique memo*, then moved to your wallet.";
+            $bridgeNote = '';
         } elseif ($destChain === 'arc') {
             $bridgeNote = "\n\nUSDC is paid straight to your *Arc* Sendra wallet after the Naira transfer.";
         } elseif (\App\Services\SendraAptosRamp::usesDayaForAptos()) {

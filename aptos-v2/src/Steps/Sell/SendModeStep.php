@@ -92,7 +92,7 @@ final class SendModeStep extends AbstractStep
                 'dest_country' => $country,
                 'xof_mode' => 'crypto_to_momo',
                 'payout_rail' => $rail,
-                'funding_rail' => $isKora ? 'kora_wallet' : 'boundlesspay_va',
+                'funding_rail' => $isKora ? 'kora_wallet' : 'centiiv_va',
                 'kora_operator_slug' => $slug !== '' ? $slug : null,
             ], ['action' => 'sell_receiver_name_prompt']);
         }
@@ -121,7 +121,7 @@ final class SendModeStep extends AbstractStep
 
     private function parseChoice(string $messageLower): ?string
     {
-        if (in_array($messageLower, ['sell_send_mode_cash', 'cash', 'momo', 'xof', 'cfa', 'ghs', 'kes', 'cash (momo)'], true)) {
+        if (in_array($messageLower, ['sell_send_mode_cash', 'cash', 'momo', 'xof', 'cfa', 'ghs', 'kes', 'tzs', 'egp', 'cash (momo)'], true)) {
             return 'cash';
         }
         if (in_array($messageLower, ['sell_send_mode_crypto', 'crypto', 'stablecoin', 'usdc', 'usdt', 'coin'], true)) {

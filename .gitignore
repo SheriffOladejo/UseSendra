@@ -84,3 +84,12 @@ var/**/*.json
 *.sql.age
 rclone.conf
 **/rclone.conf
+!.env.example
+!**/.env.example
+config/firebase-service-account.json
+**/firebase-service-account.json
+**/service-account*.json
+aptos-passkey-spike/var/
+stellar-passkey-spike/var/
+unified-passkey-web/node_modules/
+**/passkey-web/dist/

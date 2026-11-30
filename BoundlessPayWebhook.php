@@ -11,7 +11,8 @@ declare(strict_types=1);
  *
  * Signature: BoundlessPay-Signature: t=<unix>,v1=<hex HMAC-SHA256 of `${t}.${rawBody}`>
  *
- * Role split: BoundlessPay owns VA funding, XOF MoMo payouts, and WhatsApp receipts.
+ * Role: BoundlessPay transfer lifecycle + legacy checkout VA funding.
+ * Preferred funding: Centiiv VA → BoundlessPay NGN wallet (CentiivWebhook).
  * Centiiv is not on this rail.
  */
 

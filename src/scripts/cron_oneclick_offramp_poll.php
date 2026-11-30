@@ -334,9 +334,14 @@ function sendra_try_recover_centiiv_offramp(
 
     if (!sendra_centiiv_status_is_success($status)) {
         // Still pending/processing — soft backoff so we don't re-GET every minute.
+        // Kora/BoundlessPay MoMo: shorter backup window when Centiiv order.fulfilled webhook is missed.
+        $isFastRail = \AptosV2\Support\PayoutRailResolver::isKoraRail($meta)
+            || \App\Services\SendraBoundlessPayWebhookService::isBoundlessPayXofRail($meta)
+            || in_array(strtolower(trim((string) ($meta['payout_rail'] ?? ''))), ['kora', 'korapay', 'boundlesspay'], true);
+        $backoffSec = $isFastRail ? 60 : 180;
         sendra_centiiv_mark_meta($db, $row['id'], $meta, [
             'centiiv_poll_fail_count' => 0,
-            'centiiv_poll_after' => gmdate('c', time() + 180),
+            'centiiv_poll_after' => gmdate('c', time() + $backoffSec),
             'centiiv_last_status' => (string) ($data['status'] ?? $status),
         ]);
 
@@ -348,6 +353,58 @@ function sendra_try_recover_centiiv_offramp(
         if (!sendra_centiiv_claim_terminal_lock($orderId)) {
             return;
         }
+
+        // BoundlessPay XOF wallet path: Centiiv NGN pool → fund BP wallet → MoMo (not bank disburse).
+        if (\App\Services\SendraBoundlessPayWebhookService::isBoundlessPayXofRail($meta)
+            || strtolower(trim((string) ($meta['payout_rail'] ?? ''))) === 'boundlesspay'
+            || strtolower(trim((string) ($meta['funding_rail'] ?? ''))) === 'boundlesspay_wallet'
+        ) {
+            $ok = sendra_centiiv_recover_boundlesspay_momo($db, $wa, $row, $meta, $orderId, $phone);
+            if (!$ok) {
+                sendra_centiiv_release_terminal_lock($orderId);
+                sendra_centiiv_mark_meta($db, $row['id'], $meta, [
+                    'centiiv_poll_after' => gmdate('c', time() + 300),
+                    'centiiv_last_status' => (string) ($data['status'] ?? 'FULFILLED'),
+                ]);
+                echo "boundlesspay momo recover failed order={$orderId} id={$row['id']}\n";
+
+                return;
+            }
+            sendra_centiiv_mark_meta($db, $row['id'], $meta, [
+                'boundlesspay_recovered_via_cron' => gmdate('c'),
+                'centiiv_offramp_poll_done' => gmdate('c'),
+                'centiiv_offramp_poll_done_reason' => 'boundlesspay_momo',
+                'centiiv_poll_fail_count' => 0,
+            ]);
+            echo "boundlesspay momo recovered order={$orderId} id={$row['id']}\n";
+
+            return;
+        }
+
+        // Kora MoMo/bank path (KES/GHS/TZS/EGP/…): Centiiv NGN pool → fund Kora → convert+disburse.
+        if (\AptosV2\Support\PayoutRailResolver::isKoraRail($meta)) {
+            $ok = sendra_centiiv_recover_kora_momo($db, $wa, $row, $meta, $orderId, $phone);
+            if (!$ok) {
+                sendra_centiiv_release_terminal_lock($orderId);
+                sendra_centiiv_mark_meta($db, $row['id'], $meta, [
+                    'centiiv_poll_after' => gmdate('c', time() + 300),
+                    'centiiv_last_status' => (string) ($data['status'] ?? 'FULFILLED'),
+                ]);
+                echo "kora momo recover failed order={$orderId} id={$row['id']}\n";
+
+                return;
+            }
+            sendra_centiiv_mark_meta($db, $row['id'], $meta, [
+                'kora_recovered_via_cron' => gmdate('c'),
+                'centiiv_offramp_poll_done' => gmdate('c'),
+                'centiiv_offramp_poll_done_reason' => 'kora_momo',
+                'centiiv_poll_fail_count' => 0,
+            ]);
+            echo "kora momo recovered order={$orderId} id={$row['id']}\n";
+
+            return;
+        }
+
         $ok = sendra_centiiv_recover_intermediary_disburse($centiiv, $wa, $db, $row, $meta, $data, $orderId, $phone);
         if (!$ok) {
             // Pool shortfall will not self-heal via re-GET; stop polling and keep lock after one notify.
@@ -520,6 +577,226 @@ function sendra_centiiv_order_is_intermediary(array $data, array $meta): bool
     }
 
     return sendra_centiiv_meta_looks_intermediary($meta);
+}
+
+/**
+ * Kora MoMo/bank after Centiiv USDC→NGN pool credit.
+ *
+ * @param array<string, mixed> $row
+ * @param array<string, mixed> $meta
+ */
+function sendra_centiiv_recover_kora_momo(
+    \PDO $db,
+    \App\Services\WhatsAppService $wa,
+    array $row,
+    array $meta,
+    string $orderId,
+    string $phone
+): bool {
+    if (!empty($meta['kora_disburse_reference'])) {
+        return true;
+    }
+
+    $pendingId = (string) ($row['id'] ?? '');
+    if ($pendingId === '') {
+        return false;
+    }
+
+    if (is_array($meta['sell_ctx'] ?? null)) {
+        $meta = array_merge($meta['sell_ctx'], $meta);
+    }
+
+    $transferNgn = (float) ($meta['kora_transfer_ngn'] ?? 0);
+    if ($transferNgn < 100) {
+        $netNgn = (float) ($meta['kora_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
+        if ($netNgn >= 100) {
+            $den = max(1, 10000 - \App\Services\SendraKoraRampService::depositFeeBps());
+            $transferNgn = round($netNgn * 10000 / $den, 2);
+        }
+    }
+    if ($transferNgn < 100) {
+        error_log('oneclick poll Kora: missing transfer NGN for order ' . $orderId);
+
+        return false;
+    }
+
+    $repo = new \AptosV2\Persistence\PendingTransactionRepository($db);
+    $repo->mergeMeta($pendingId, [
+        'kora_disburse_started' => true,
+        'kora_disburse_started_at' => gmdate('c'),
+    ]);
+
+    if (empty($meta['kora_funding_tracking_id'])) {
+        // Silent recover: no mid-flow WA (receipt only when payout completes).
+        // Empty trackingId → fundKoraReservedFromCentiiv generates a UUID (Centiiv requirement).
+        $fund = \App\Services\SendraKoraRampService::fundKoraReservedFromCentiiv(
+            $transferNgn,
+            '',
+            'Sendra Kora MoMo ' . $phone
+        );
+        if (empty($fund['success'])) {
+            $err = (string) ($fund['error'] ?? 'Could not fund Kora');
+            error_log('oneclick poll Kora funding failed order=' . $orderId . ' err=' . $err);
+            $repo->mergeMeta($pendingId, [
+                'kora_funding_error' => $err,
+                'kora_disburse_error' => $err,
+                'kora_disburse_failed_at' => gmdate('c'),
+                'kora_disburse_started' => false,
+            ]);
+
+            return false;
+        }
+        $repo->mergeMeta($pendingId, [
+            'kora_funding_tracking_id' => (string) ($fund['tracking_id'] ?? ''),
+            'kora_funding_amount_ngn' => $transferNgn,
+            'kora_funding_at' => gmdate('c'),
+        ]);
+        $meta['kora_funding_tracking_id'] = (string) ($fund['tracking_id'] ?? '');
+        usleep(2500000);
+        $fresh = $repo->findById($pendingId);
+        if (is_array($fresh)) {
+            $decoded = json_decode((string) ($fresh['human_description'] ?? ''), true);
+            if (is_array($decoded)) {
+                $meta = array_merge($meta, $decoded);
+                if (is_array($decoded['sell_ctx'] ?? null)) {
+                    $meta = array_merge($decoded['sell_ctx'], $meta);
+                }
+            }
+        }
+    }
+
+    $result = \App\Services\SendraKoraRampService::convertAndDisburseFromMeta($meta);
+    if (empty($result['success'])) {
+        $err = (string) ($result['error'] ?? 'Kora transfer failed');
+        error_log('oneclick poll Kora transfer failed order=' . $orderId . ' err=' . $err);
+        $repo->mergeMeta($pendingId, [
+            'kora_disburse_error' => $err,
+            'kora_disburse_failed_at' => gmdate('c'),
+        ]);
+
+        return false;
+    }
+
+    $ref = (string) ($result['transfer_reference'] ?? '');
+    $destAmt = (float) ($result['dest_amount'] ?? 0);
+    $repo->mergeMeta($pendingId, [
+        'kora_disburse_reference' => $ref,
+        'kora_disburse_dest_amount' => $destAmt,
+        'kora_disburse_status' => 'submitted',
+        'kora_disburse_completed_at' => gmdate('c'),
+        'status_hint' => 'kora_submitted',
+    ]);
+    // No WA here — user gets the receipt when Kora marks the payout complete.
+
+    return true;
+}
+
+/**
+ * BoundlessPay MoMo after Centiiv USDC→NGN pool credit.
+ *
+ * @param array<string, mixed> $row
+ * @param array<string, mixed> $meta
+ */
+function sendra_centiiv_recover_boundlesspay_momo(
+    \PDO $db,
+    \App\Services\WhatsAppService $wa,
+    array $row,
+    array $meta,
+    string $orderId,
+    string $phone
+): bool {
+    if (!empty($meta['boundlesspay_transfer_id'])) {
+        return true;
+    }
+
+    $pendingId = (string) ($row['id'] ?? '');
+    if ($pendingId === '') {
+        return false;
+    }
+
+    $transferNgn = (float) ($meta['boundlesspay_transfer_ngn'] ?? 0);
+    if ($transferNgn < 100) {
+        $transferNgn = (float) ($meta['boundlesspay_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
+    }
+    if ($transferNgn < 100) {
+        error_log('oneclick poll BoundlessPay: missing transfer NGN for order ' . $orderId);
+
+        return false;
+    }
+
+    $repo = new \AptosV2\Persistence\PendingTransactionRepository($db);
+
+    if (empty($meta['boundlesspay_funding_tracking_id'])) {
+        if ($phone !== '') {
+            $wa->sendMessage(
+                $phone,
+                "✅ *Naira settlement received*\n\n"
+                . "Order `{$orderId}` — funding MoMo payout now…"
+            );
+        }
+        $fund = \App\Services\SendraBoundlessPayRampService::fundBoundlessPayWalletFromCentiiv(
+            $transferNgn,
+            '',
+            'Sendra BoundlessPay MoMo ' . $phone
+        );
+        if (empty($fund['success'])) {
+            $err = (string) ($fund['error'] ?? 'Could not fund BoundlessPay');
+            error_log('oneclick poll BoundlessPay funding failed order=' . $orderId . ' err=' . $err);
+            $repo->mergeMeta($pendingId, [
+                'boundlesspay_funding_error' => $err,
+                'boundlesspay_disburse_error' => $err,
+                'boundlesspay_disburse_failed_at' => gmdate('c'),
+            ]);
+
+            return false;
+        }
+        $repo->mergeMeta($pendingId, [
+            'boundlesspay_funding_tracking_id' => (string) ($fund['tracking_id'] ?? ''),
+            'boundlesspay_funding_amount_ngn' => $transferNgn,
+            'boundlesspay_funding_at' => gmdate('c'),
+        ]);
+        $meta['boundlesspay_funding_tracking_id'] = (string) ($fund['tracking_id'] ?? '');
+        usleep(2500000);
+        $fresh = $repo->findById($pendingId);
+        if (is_array($fresh)) {
+            $decoded = json_decode((string) ($fresh['human_description'] ?? ''), true);
+            if (is_array($decoded)) {
+                $meta = array_merge($meta, $decoded);
+            }
+        }
+    }
+
+    $result = \App\Services\SendraBoundlessPayOrchestrator::triggerXofPayoutAfterCentiivNgn(
+        $db,
+        $pendingId,
+        $meta,
+        $row,
+        $transferNgn
+    );
+    if (empty($result['success'])) {
+        $err = (string) ($result['error'] ?? 'BoundlessPay transfer failed');
+        error_log('oneclick poll BoundlessPay transfer failed order=' . $orderId . ' err=' . $err);
+        $repo->mergeMeta($pendingId, [
+            'boundlesspay_disburse_error' => $err,
+            'boundlesspay_disburse_failed_at' => gmdate('c'),
+        ]);
+
+        return false;
+    }
+
+    if ($phone !== '' && empty($result['already'])) {
+        $xof = (string) ($result['destination_amount'] ?? $meta['boundlesspay_xof_amount'] ?? '');
+        $ref = (string) ($result['reference'] ?? $result['transfer_id'] ?? '');
+        $wa->sendMessage(
+            $phone,
+            "✅ *MoMo payout submitted*\n\n"
+            . ($xof !== '' ? "≈ CFA " . number_format((float) $xof, 0, '.', ',') . "\n" : '')
+            . ($ref !== '' ? "Ref: `{$ref}`\n" : '')
+            . "You'll get a receipt when it completes."
+        );
+    }
+
+    return true;
 }
 
 /**

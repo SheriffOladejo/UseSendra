@@ -67,6 +67,11 @@ final class WalletStep extends AbstractStep
                 return $fail;
             }
         } else {
+            if (\App\Services\SendraAptosRamp::aptosOneClickPaused()) {
+                $this->reply($ctx, \App\Services\SendraAptosRamp::oneClickPauseMessage());
+
+                return StepResult::complete(['action' => 'sell_aptos_oneclick_paused']);
+            }
             /** @var AptosBalanceService $balances */
             $balances = $ctx->services->get('aptos_balance');
             if ($fail = Guard::validateCryptoAmount($ctx, $ctx->whatsapp(), $balances, $amountStr, $asset)) {
@@ -135,7 +140,8 @@ final class WalletStep extends AbstractStep
 
         $formatExample = $fiat === 'KES'
             ? "Reply in this format:\n`0758901726 Mpesa` or `0758901726 KCB`\nExample: `0758901726 Mpesa`"
-            : "Reply in this format:\n`0123456789 BankName`\nExample: `0123456789 GTBank`";
+            : "Reply in this format:\n`0123456789 BankName`\nExample: `0123456789 GTBank`\n"
+                . "MoMo (use country code): `233241234567 MTN` or `22890123456 Moov`";
 
         $this->reply(
             $ctx,

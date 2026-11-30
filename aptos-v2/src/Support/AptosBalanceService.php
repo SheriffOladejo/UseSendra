@@ -42,10 +42,11 @@ final class AptosBalanceService
 
         $b = $j['balances'];
 
+        // Keep 6dp for USDC/USDT so full-balance sweeps never round *up* past on-chain raw.
         return [
-            'APT' => number_format((float) ($b['APT'] ?? 0), 4),
-            'USDC' => number_format((float) ($b['USDC'] ?? 0), 2),
-            'USDT' => number_format((float) ($b['USDT'] ?? 0), 2),
+            'APT' => number_format((float) ($b['APT'] ?? 0), 4, '.', ''),
+            'USDC' => number_format((float) ($b['USDC'] ?? 0), 6, '.', ''),
+            'USDT' => number_format((float) ($b['USDT'] ?? 0), 6, '.', ''),
         ];
     }
 

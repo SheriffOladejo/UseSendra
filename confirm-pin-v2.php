@@ -15,6 +15,7 @@ require __DIR__ . '/config/Database.php';
 
 use App\Models\User;
 use App\Services\PinConfirmTokenService;
+use App\Services\PinSecurityService;
 use AptosV2\Bootstrap\PinConfirmBootstrap;
 use AptosV2\Support\SecurityQuestionForm;
 use AptosV2\Support\SecurityQuestionService;
@@ -202,6 +203,18 @@ function renderPage(string $title, string $bodyHtml, ?string $token = null, ?str
             border-color: var(--brand);
             box-shadow: 0 0 0 4px rgba(7, 94, 84, 0.12);
         }
+        .reset-pin-row {
+            display: flex;
+            justify-content: flex-end;
+            margin: 8px 0 4px;
+        }
+        .reset-pin-row a {
+            color: var(--brand);
+            font-size: 0.88rem;
+            font-weight: 650;
+            text-decoration: none;
+        }
+        .reset-pin-row a:hover { text-decoration: underline; }
         .hint {
             margin-top: 8px;
             font-size: 0.8rem;
@@ -495,6 +508,7 @@ function renderPinForm(
         $html .= '<div class="field">'
             . '<label for="pin_current">Current PIN</label>'
             . '<input class="pin-input" id="pin_current" name="pin_current" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="current-password" required>'
+            . '<div class="reset-pin-row"><a href="/reset-pin.php">Reset PIN</a></div>'
             . '</div>'
             . '<div class="field">'
             . '<label for="pin">New PIN</label>'
@@ -506,7 +520,8 @@ function renderPinForm(
             . '</div>';
     } else {
         $html .= '<label for="pin">6-digit PIN</label>'
-            . '<input class="pin-input" id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>';
+            . '<input class="pin-input" id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>'
+            . '<div class="reset-pin-row"><a href="/reset-pin.php">Reset PIN</a></div>';
     }
 
     $loading = 'Confirming…';
@@ -599,6 +614,26 @@ if ($isSetup) {
         );
     }
 
+    $pendingStatus = strtolower(trim((string) ($pending['status'] ?? '')));
+    if ($pendingStatus !== '' && $pendingStatus !== 'pending') {
+        renderPage(
+            'Transaction unavailable',
+            '<h2>Transaction unavailable</h2>'
+            . '<p class="subtitle">This transaction was already processed, cancelled, or expired. Check WhatsApp for an update.</p>'
+        );
+    }
+
+    $lockMsg = (new PinSecurityService($db))->activeLockMessage($phone);
+    if ($lockMsg !== null) {
+        $plain = trim(preg_replace('/\s+/', ' ', str_replace(['*', '_', '`'], '', $lockMsg)) ?? '');
+        renderPage(
+            'Transfers locked',
+            '<h2>Transfers locked</h2>'
+            . '<p class="subtitle">' . h($plain) . '</p>'
+            . '<div class="alert alert-error">Wrong PIN was entered too many times. This pending transaction cannot be confirmed.</div>'
+        );
+    }
+
     if (strtotime((string) $pending['expires_at']) < time()) {
         renderPage(
             'Transaction expired',
@@ -681,23 +716,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $pendingRow = $postPinService->getPendingForWeb($pendingId);
         v2RebindForPending($pendingRow);
 
-        if (!$userModel->verifyPin($phone, $pin)) {
-            $error = 'Wrong PIN. Please try again.';
-        } else {
-            $result = $postPinService->confirmWithPin($phone, $pin, $pendingId, false, true, true);
-            $confirmed = $result->success;
-
-            if ($confirmed) {
-                renderSuccessPage(
-                    'Confirmed',
-                    'Transaction confirmed',
-                    'Your transaction is processing — check WhatsApp for the receipt.',
-                    WhatsAppBotResolver::originPhoneNumberIdFromPending($pendingRow)
-                        ?? $whatsappService->getPhoneNumberId()
-                );
-            }
-            $error = (string) ($result->error ?? 'Wrong PIN. Please try again.');
+        $result = $postPinService->confirmWithPin($phone, $pin, $pendingId, false, true, true);
+        if ($result->success) {
+            renderSuccessPage(
+                'Confirmed',
+                'Transaction confirmed',
+                'Your transaction is processing — check WhatsApp for the receipt.',
+                WhatsAppBotResolver::originPhoneNumberIdFromPending($pendingRow)
+                    ?? $whatsappService->getPhoneNumberId()
+            );
         }
+        $error = (string) ($result->error ?? 'Wrong PIN. Please try again.');
     }
 
     $securityHtml = securitySection($securityQuestions, $phone, $token, $requireSecurityChallenge, 'confirm-pin-v2.php');

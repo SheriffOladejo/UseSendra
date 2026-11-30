@@ -24,8 +24,8 @@ final class StellarBalanceService
         $b = $j['balances'];
 
         return [
-            'USDC' => number_format((float) ($b['USDC'] ?? 0), 2),
-            'USDT' => number_format((float) ($b['USDT'] ?? 0), 2),
+            'USDC' => number_format((float) ($b['USDC'] ?? 0), 6, '.', ''),
+            'USDT' => number_format((float) ($b['USDT'] ?? 0), 6, '.', ''),
         ];
     }
 }

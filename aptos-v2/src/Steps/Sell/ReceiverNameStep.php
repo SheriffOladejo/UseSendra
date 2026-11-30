@@ -12,7 +12,7 @@ use AptosV2\Support\PayoutRailResolver;
 use AptosV2\Support\XofCorridorCatalog;
 
 /**
- * Collect MoMo recipient name, then route to BoundlessPay VA or Kora wallet sell.
+ * Collect MoMo/bank recipient name, then route to wallet-funded BoundlessPay or Kora sell.
  */
 final class ReceiverNameStep extends AbstractStep
 {
@@ -100,10 +100,19 @@ final class ReceiverNameStep extends AbstractStep
                     'wallet_chain' => (string) $ctx->stateValue('wallet_chain', '') ?: null,
                 ], static fn ($v) => $v !== null && $v !== '');
 
+                // Fiat-first: fund from Sendra USDT/USDC (same as BoundlessPay XOF).
                 if ($cryptoAmount === '' || $asset === '') {
-                    $sellCtx['funding_rail'] = 'centiiv_va';
+                    $sellCtx['funding_rail'] = 'kora_wallet';
+                    $this->buttons(
+                        $ctx,
+                        "Tap *USDT* or *USDC* to fund this payout from your Sendra wallet.\n*cancel* stops.",
+                        [
+                            'sell_pick_usdt' => 'USDT',
+                            'sell_pick_usdc' => 'USDC',
+                        ]
+                    );
 
-                    return $executor->finalizeKoraCentiivVaFunding($ctx, $sellCtx);
+                    return StepResult::transition('sell', 'asset', $sellCtx, ['action' => 'sell_kora_bank_need_asset']);
                 }
 
                 $sellCtx['funding_rail'] = 'kora_wallet';
@@ -130,11 +139,19 @@ final class ReceiverNameStep extends AbstractStep
                 'wallet_chain' => (string) $ctx->stateValue('wallet_chain', '') ?: null,
             ], static fn ($v) => $v !== null && $v !== '');
 
-            // Fiat-first (no crypto): Centiiv NGN VA → Sendra funds Kora → MoMo.
+            // Fiat-first (no crypto yet): pick USDT/USDC wallet — not Centiiv NGN VA.
             if ($cryptoAmount === '' || $asset === '') {
-                $sellCtx['funding_rail'] = 'centiiv_va';
+                $sellCtx['funding_rail'] = 'kora_wallet';
+                $this->buttons(
+                    $ctx,
+                    "Tap *USDT* or *USDC* to fund this MoMo payout from your Sendra wallet.\n*cancel* stops.",
+                    [
+                        'sell_pick_usdt' => 'USDT',
+                        'sell_pick_usdc' => 'USDC',
+                    ]
+                );
 
-                return $executor->finalizeKoraCentiivVaFunding($ctx, $sellCtx);
+                return StepResult::transition('sell', 'asset', $sellCtx, ['action' => 'sell_kora_need_asset']);
             }
 
             $sellCtx['funding_rail'] = 'kora_wallet';
@@ -142,7 +159,7 @@ final class ReceiverNameStep extends AbstractStep
             return $executor->finalizeKoraMomoPayout($ctx, $sellCtx);
         }
 
-        // BoundlessPay XOF VA path
+        // BoundlessPay XOF: prefer wallet USDC/USDT (like Kora crypto MoMo); VA remains fallback.
         $sellCtx = array_filter([
             'fiat' => 'XOF',
             'target_receive_ngn' => (float) $ctx->stateValue('target_receive_ngn', 0),
@@ -155,10 +172,13 @@ final class ReceiverNameStep extends AbstractStep
             'bank_name' => $bankDisplay,
             'account_name' => $name,
             'xof_country' => $country,
+            'dest_country' => $country,
             'xof_mode' => (string) $ctx->stateValue('xof_mode', ''),
             'payout_rail' => 'boundlesspay',
-            'funding_rail' => 'boundlesspay_va',
+            'funding_rail' => 'boundlesspay_wallet',
+            'wallet_chain' => (string) $ctx->stateValue('wallet_chain', '') ?: null,
             'boundlesspay_ngn_amount' => (float) $ctx->stateValue('boundlesspay_ngn_amount', 0) ?: null,
+            'boundlesspay_transfer_ngn' => (float) $ctx->stateValue('boundlesspay_transfer_ngn', 0) ?: null,
             'boundlesspay_xof_amount' => (float) $ctx->stateValue('boundlesspay_xof_amount', 0) ?: null,
             'boundlesspay_rate' => (float) $ctx->stateValue('boundlesspay_rate', 0) ?: null,
             'boundlesspay_fee_ngn' => (float) $ctx->stateValue('boundlesspay_fee_ngn', 0) ?: null,
@@ -168,7 +188,20 @@ final class ReceiverNameStep extends AbstractStep
             'rate_display' => (string) $ctx->stateValue('rate_display', '') ?: null,
         ], static fn ($v) => $v !== null && $v !== '');
 
-        return $executor->finalizeBoundlessPayXofVaFunding($ctx, $sellCtx);
+        if ($cryptoAmount === '' || $asset === '') {
+            $this->buttons(
+                $ctx,
+                "Tap *USDT* or *USDC* to fund this MoMo payout from your Sendra wallet.\n*cancel* stops.",
+                [
+                    'sell_pick_usdt' => 'USDT',
+                    'sell_pick_usdc' => 'USDC',
+                ]
+            );
+
+            return StepResult::transition('sell', 'asset', $sellCtx, ['action' => 'sell_bp_need_asset']);
+        }
+
+        return $executor->finalizeBoundlessPayWalletPayout($ctx, $sellCtx);
     }
 
     public static function parseReceiverName(string $raw): ?string

@@ -47,40 +47,55 @@ final class BankService
             || str_starts_with($accountNumber, '254')
             || (str_starts_with($accountNumber, '07') && (empty($bankNameGuess) || str_contains($bankGuessLower, 'pesa')));
 
+        // Route MoMo from destination dial only — never from bare "MoMo"/"CFA" text.
+        // (sell-bank now prefers PayoutRailResolver first; this is defense for leftover XOF state.)
         $isXofMoMo = $fiat === 'XOF'
-            || \AptosV2\Support\XofCorridorCatalog::isSupportedDial($accountNumber)
-            || str_contains($bankGuessLower, 'momo')
-            || str_contains($bankGuessLower, 'cfa');
+            || \AptosV2\Support\XofCorridorCatalog::isSupportedDial($accountNumber);
 
         if ($isMpesa) {
             $code = 'MPESA';
             $ctx['fiat'] = 'KES';
             $fiat = 'KES';
         } elseif ($isXofMoMo) {
+            $countryHint = \AptosV2\Support\XofCorridorCatalog::countryCodeFromPhone($accountNumber);
+            if ($countryHint === null && $fiat === 'XOF') {
+                $countryHint = strtoupper((string) ($ctx['xof_country'] ?? $ctx['dest_country'] ?? ''));
+                if ($countryHint === '' || \AptosV2\Support\XofCorridorCatalog::countryMeta($countryHint) === null) {
+                    $countryHint = null;
+                }
+            }
+            if ($countryHint === null) {
+                $this->whatsapp->sendMessage(
+                    $from,
+                    "❌ Could not tell which country that MoMo number is for.\n\n"
+                    . "Use the full international number (e.g. `22890123456 MTN`) and network name.\n"
+                    . 'Type *cancel* to stop.'
+                );
+
+                return false;
+            }
+
             $ctx['fiat'] = 'XOF';
             $fiat = 'XOF';
-            $netGuess = strtoupper(trim((string) ($ctx['bank_code'] ?? $bankNameGuess)));
-            if (str_contains($bankGuessLower, 'tmoney') || str_contains($bankGuessLower, 't-money') || str_contains($bankGuessLower, 'togocom')) {
-                $code = 'TMONEY';
-            } elseif (str_contains($bankGuessLower, 'moov') || str_contains($bankGuessLower, 'flooz')) {
-                $code = 'MOOV';
-            } elseif (str_contains($bankGuessLower, 'mixx') || str_contains($bankGuessLower, 'miix') || str_contains($bankGuessLower, 'yas')) {
-                $code = 'MIXX';
-            } elseif (str_contains($bankGuessLower, 'mtn')) {
-                $code = 'MTN';
-            } elseif (str_contains($bankGuessLower, 'orange')) {
-                $code = 'ORANGE';
-            } elseif (str_contains($bankGuessLower, 'wave')) {
-                $code = 'WAVE';
-            } elseif (str_contains($bankGuessLower, 'free')) {
-                $code = 'FREE';
-            } elseif (in_array($netGuess, ['TMONEY', 'MOOV', 'MIXX', 'MIIX', 'YAS', 'MTN', 'ORANGE', 'WAVE', 'FREE'], true)) {
-                $code = $netGuess === 'YAS' ? 'MIXX' : $netGuess;
-            } else {
-                $countryHint = \AptosV2\Support\XofCorridorCatalog::countryCodeFromPhone($accountNumber) ?? 'TG';
-                $resolved = \AptosV2\Support\XofCorridorCatalog::resolveNetworkCode($countryHint, $bankNameGuess);
-                $code = $resolved ?? ($countryHint === 'BJ' ? 'MTN' : 'TMONEY');
+            $ctx['xof_country'] = $countryHint;
+            $ctx['dest_country'] = $countryHint;
+            $resolved = \AptosV2\Support\XofCorridorCatalog::resolveNetworkCode($countryHint, $bankNameGuess);
+            if ($resolved === null) {
+                $netGuess = strtoupper(trim((string) ($ctx['bank_code'] ?? '')));
+                if ($netGuess !== '') {
+                    $resolved = \AptosV2\Support\XofCorridorCatalog::resolveNetworkCode($countryHint, $netGuess);
+                }
             }
+            if ($resolved === null) {
+                $this->whatsapp->sendMessage(
+                    $from,
+                    "❌ Which MoMo network is that number on?\n\n"
+                    . 'Reply with the network name (e.g. *MTN*, *Moov*, *TMoney*), or type *cancel*.'
+                );
+
+                return false;
+            }
+            $code = $resolved;
         } else {
             $code = SendraCentiivRampService::resolveBankCode($bankNameGuess, $banks);
         }
@@ -90,10 +105,6 @@ final class BankService
                 $code = 'MPESA';
                 $ctx['fiat'] = 'KES';
                 $fiat = 'KES';
-            } elseif ($fiat === 'XOF' || $isXofMoMo) {
-                $code = 'TMONEY';
-                $ctx['fiat'] = 'XOF';
-                $fiat = 'XOF';
             } else {
                 $this->whatsapp->sendMessage(
                     $from,

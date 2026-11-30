@@ -141,6 +141,7 @@ final class SendraPayoutReceiptImageService
                 $refValue = preg_replace('/^Crypto bridge\s*\(1Click\):\s*/i', '', $bridge) ?: $bridge;
             }
         }
+        $refValue = SendraCentiivPayoutReceiptFactory::sanitizePublicPayoutReference($refValue);
 
         $verifyModel = array_merge($model, [
             'display_reference' => $refValue,
@@ -455,6 +456,8 @@ final class SendraPayoutReceiptImageService
             'ETB' => [[7, 137, 48], [252, 209, 22], [218, 18, 26]],
             'UGX' => [[0, 0, 0], [252, 220, 4], [217, 0, 0]],
             'EGP' => [[206, 17, 38], [255, 255, 255], [0, 0, 0]],
+            // Tanzania: green / yellow / blue (simplified horizontal)
+            'TZS' => [[30, 181, 58], [252, 209, 22], [0, 163, 224]],
             default => [[15, 62, 46], [46, 178, 140], [15, 62, 46]],
         };
         $tmp = imagecreatetruecolor($d, $d);

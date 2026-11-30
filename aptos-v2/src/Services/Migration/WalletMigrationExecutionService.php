@@ -27,6 +27,9 @@ final class WalletMigrationExecutionService
 {
     private const MIN_TRANSFER = 0.01;
 
+    /** Leftover custodial stables (USDC+USDT) at or below this may be abandoned on insufficient-balance errors. */
+    private const DUST_USDC_THRESHOLD = 0.1;
+
     public function __construct(
         private User $userModel,
         private WhatsAppService $whatsapp,
@@ -66,34 +69,30 @@ final class WalletMigrationExecutionService
         $results['stellar'] = $this->sweepStellar($user);
         $results['arc'] = $this->sweepArc($user);
 
+        [$blockingFailed, $dustIgnored, $results] = $this->classifySweepFailures($results, $user);
+
         $this->pendingTx->mergeMeta($pendingId, [
             'migration_results' => $results,
+            'migration_dust_ignored' => $dustIgnored,
             'migration_completed_at' => gmdate('c'),
         ]);
 
-        $failed = [];
-        foreach ($results as $chain => $row) {
-            if (($row['status'] ?? '') === 'failed') {
-                $failed[] = $chain . ': ' . (string) ($row['error'] ?? 'failed');
-            }
-        }
-
-        if ($failed !== []) {
+        if ($blockingFailed !== []) {
             $this->pendingTx->updateStatus($pendingId, 'failed');
             CustodialMigration::markFailed($this->userModel, $phone);
             $this->userModel->clearPendingTransaction($phone);
             $this->whatsapp->sendMessage(
                 $phone,
                 "❌ Migration could not finish moving all funds.\n\n" .
-                implode("\n", $failed) . "\n\n" .
+                implode("\n", $blockingFailed) . "\n\n" .
                 "Your custodial keys are still on file. Try again from your next transaction (we'll resend *Enter PIN*)."
             );
 
             return ['success' => false, 'error' => 'partial_or_failed_sweep'];
         }
 
-        // Preference flip only after sweeps succeed (or were zero-balance skips).
-        // Custodial encrypted_* keys are intentionally left untouched.
+        // Preference flip after sweeps succeed, skip, or only leave dust (< 0.1 USDC)
+        // on insufficient-balance errors. Custodial encrypted_* keys stay on file.
         CustodialMigration::markCompleted($this->userModel, $phone);
         $this->pendingTx->updateStatus($pendingId, 'confirmed');
         $this->userModel->clearPendingTransaction($phone);
@@ -106,12 +105,14 @@ final class WalletMigrationExecutionService
         $stellar = (string) (StellarAddress::passkeyFromUser($user) ?? '');
 
         $movedLines = $this->formatMovedLines($results);
+        $dustLines = $this->formatDustLines($dustIgnored);
 
         $this->whatsapp->sendMessage(
             $phone,
             "✅ *Migration complete*\n\n" .
             "Your preferred wallet is now self-custodial.\n\n" .
             ($movedLines !== '' ? "*Moved*\n{$movedLines}\n\n" : '') .
+            ($dustLines !== '' ? "*Left on old wallets (dust)*\n{$dustLines}\n\n" : '') .
             "*New addresses*\n" .
             "*Aptos*\n`{$aptos}`\n\n" .
             "*Arc*\n`{$arc}`\n\n" .
@@ -122,6 +123,153 @@ final class WalletMigrationExecutionService
         );
 
         return ['success' => true];
+    }
+
+    /**
+     * Insufficient-balance failures with < 0.1 USDC left on that custodial wallet
+     * do not block flipping preferred_* to passkey.
+     *
+     * @param array<string, array<string, mixed>> $results
+     * @param array<string, mixed> $user
+     * @return array{0: list<string>, 1: list<array<string, mixed>>, 2: array<string, array<string, mixed>>}
+     */
+    private function classifySweepFailures(array $results, array $user): array
+    {
+        $blocking = [];
+        $dustIgnored = [];
+
+        foreach ($results as $chain => $row) {
+            if (($row['status'] ?? '') !== 'failed') {
+                continue;
+            }
+
+            $error = (string) ($row['error'] ?? 'failed');
+            $remainingStables = $this->custodialStablesRemaining($chain, $user, $row);
+
+            if ($this->isInsufficientBalanceError($error) && $remainingStables < self::DUST_USDC_THRESHOLD) {
+                $results[$chain] = array_merge($row, [
+                    'status' => 'skipped',
+                    'reason' => 'dust_insufficient_balance',
+                    'remaining_usdc' => $this->formatAmount($remainingStables),
+                    'original_error' => $error,
+                ]);
+                $dustIgnored[] = [
+                    'chain' => $chain,
+                    'remaining_usdc' => $this->formatAmount($remainingStables),
+                    'error' => $error,
+                ];
+                continue;
+            }
+
+            $blocking[] = $chain . ': ' . $error;
+        }
+
+        return [$blocking, $dustIgnored, $results];
+    }
+
+    /**
+     * Stablecoin (USDC + USDT where applicable) still on the custodial wallet after a failed sweep.
+     *
+     * @param array<string, mixed> $user
+     * @param array<string, mixed> $row
+     */
+    private function custodialStablesRemaining(string $chain, array $user, array $row): float
+    {
+        if (isset($row['remaining_stables']) && is_numeric($row['remaining_stables'])) {
+            return (float) $row['remaining_stables'];
+        }
+        // Legacy field from older failure payloads (USDC-only) — prefer live re-read below.
+        $legacyHint = isset($row['remaining_usdc']) && is_numeric($row['remaining_usdc'])
+            ? (float) $row['remaining_usdc']
+            : null;
+
+        try {
+            if ($chain === 'aptos') {
+                $addr = AptosAddress::fromUser($user);
+                if ($addr === null) {
+                    return 0.0;
+                }
+                $balances = $this->aptosBalances->fetch($addr);
+                if ($balances === null) {
+                    throw new \RuntimeException('aptos balance unavailable');
+                }
+
+                return $this->parseAmount((string) ($balances['USDC'] ?? '0'))
+                    + $this->parseAmount((string) ($balances['USDT'] ?? '0'));
+            }
+            if ($chain === 'stellar') {
+                $addr = StellarAddress::fromUser($user);
+                if ($addr === null) {
+                    return 0.0;
+                }
+                $balances = $this->stellarBalances->fetch($addr);
+                if ($balances === null) {
+                    throw new \RuntimeException('stellar balance unavailable');
+                }
+
+                return $this->parseAmount((string) ($balances['USDC'] ?? '0'))
+                    + $this->parseAmount((string) ($balances['USDT'] ?? '0'));
+            }
+            if ($chain === 'arc') {
+                $addr = ArcAddress::fromUser($user);
+                if ($addr === null) {
+                    return 0.0;
+                }
+                $balances = $this->arcBalances->fetch($addr);
+                if ($balances === null) {
+                    throw new \RuntimeException('arc balance unavailable');
+                }
+
+                return $this->parseAmount((string) ($balances['USDC'] ?? '0'));
+            }
+        } catch (\Throwable $e) {
+            error_log('WalletMigrationExecutionService::custodialStablesRemaining: ' . $e->getMessage());
+        }
+
+        if (isset($row['attempted_amount']) && is_numeric($row['attempted_amount'])) {
+            return (float) $row['attempted_amount'];
+        }
+        if (isset($row['attempted_usdc']) && is_numeric($row['attempted_usdc'])) {
+            return (float) $row['attempted_usdc'];
+        }
+        if ($legacyHint !== null) {
+            // Fail closed if we only have a USDC-only hint and cannot re-read: treat as blocking
+            // when the hint is zero (USDT may still be stuck).
+            return $legacyHint > 0.0 ? $legacyHint : self::DUST_USDC_THRESHOLD;
+        }
+
+        return self::DUST_USDC_THRESHOLD; // fail closed: treat as blocking when unknown
+    }
+
+    private function isInsufficientBalanceError(string $error): bool
+    {
+        $lower = strtolower($error);
+
+        return str_contains($lower, 'insufficient balance')
+            || str_contains($lower, 'einsufficient_balance')
+            || str_contains($lower, 'insufficient funds')
+            || str_contains($lower, 'insufficient_funds');
+    }
+
+    /**
+     * @param list<array<string, mixed>> $dustIgnored
+     */
+    private function formatDustLines(array $dustIgnored): string
+    {
+        if ($dustIgnored === []) {
+            return '';
+        }
+
+        $labels = ['aptos' => 'Aptos', 'stellar' => 'Stellar', 'arc' => 'Arc'];
+        $lines = [];
+        foreach ($dustIgnored as $row) {
+            $chain = (string) ($row['chain'] ?? '');
+            $label = $labels[$chain] ?? $chain;
+            $amt = (string) ($row['remaining_usdc'] ?? '0');
+            $lines[] = "*{$label}:* ~{$amt} USDC/USDT";
+        }
+
+        return implode("\n", $lines);
     }
 
     /**
@@ -154,9 +302,16 @@ final class WalletMigrationExecutionService
             $amountStr = $this->formatAmount($amount);
             $result = $this->transferAptos($from, $key, $to, $amountStr, $asset);
             if (empty($result['success'])) {
+                $remainingStables = $this->parseAmount((string) ($balances['USDC'] ?? '0'))
+                    + $this->parseAmount((string) ($balances['USDT'] ?? '0'));
+
                 return [
                     'status' => 'failed',
                     'error' => (string) ($result['error'] ?? "Aptos {$asset} transfer failed"),
+                    'remaining_stables' => $remainingStables,
+                    'remaining_usdc' => $remainingStables,
+                    'attempted_asset' => $asset,
+                    'attempted_amount' => $amountStr,
                     'transfers' => $transfers,
                 ];
             }
@@ -239,9 +394,16 @@ final class WalletMigrationExecutionService
                 'currency' => $asset,
             ]);
             if (empty($result['success'])) {
+                $remainingStables = $this->parseAmount((string) ($balances['USDC'] ?? '0'))
+                    + $this->parseAmount((string) ($balances['USDT'] ?? '0'));
+
                 return [
                     'status' => 'failed',
                     'error' => (string) ($result['error'] ?? "Stellar {$asset} transfer failed"),
+                    'remaining_stables' => $remainingStables,
+                    'remaining_usdc' => $remainingStables,
+                    'attempted_asset' => $asset,
+                    'attempted_amount' => $amountStr,
                     'transfers' => $transfers,
                 ];
             }
@@ -313,6 +475,8 @@ final class WalletMigrationExecutionService
             return [
                 'status' => 'failed',
                 'error' => (string) ($result['error'] ?? 'Arc USDC transfer failed'),
+                'remaining_usdc' => $balance,
+                'attempted_amount' => $amountStr,
             ];
         }
 

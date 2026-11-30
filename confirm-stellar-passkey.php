@@ -125,6 +125,7 @@ if (isset($_GET['api']) && (string) $_GET['api'] === '1') {
         if (!is_array($credentialRecord)) {
             $credentialRecord = null;
         }
+        $feeHop = !empty($meta[\App\Services\Agent\AgentWaFeeRouter::META_FLAG]);
         jsonOut(array_merge($kitCfg, [
             'success' => true,
             'phone' => $phone,
@@ -141,17 +142,39 @@ if (isset($_GET['api']) && (string) $_GET['api'] === '1') {
             'tx_type' => $txType,
             'kind' => (string) ($meta['kind'] ?? ''),
             'status' => $status,
-            'already_done' => in_array($status, ['confirmed', 'failed', 'cancelled', 'expired'], true),
+            'already_done' => in_array($status, ['confirmed', 'failed', 'cancelled', 'expired'], true)
+                && (empty($meta[\App\Services\Agent\AgentWaFeeRouter::META_FLAG]) || !empty($meta['fee_hop_forward_tx_hash'])),
             'tx_hash' => (string) ($pending['tx_hash'] ?? ''),
             'relayerUrl' => $relayerUrl,
             'rpId' => 'usesendra.com',
             'rpName' => 'Sendra',
             'whatsapp_url' => $waUrl,
+            'summary' => (string) ($meta['summary'] ?? ''),
+            'fee_hop' => $feeHop ? [
+                'gross_amount' => (string) ($pending['amount'] ?? ''),
+                'net_amount' => (string) ($meta['net_amount'] ?? ''),
+                'fee_amount' => (string) ($meta['fee_amount'] ?? ''),
+                'final_destination' => (string) ($meta['final_destination'] ?? ''),
+                'fee_wallet' => (string) ($meta['fee_wallet'] ?? $recipient),
+            ] : null,
         ]));
     }
 
     if ($action === 'complete') {
         if (in_array($status, ['confirmed'], true)) {
+            // Retry hop-2 if user leg already landed but forward never completed.
+            if (!empty($meta[\App\Services\Agent\AgentWaFeeRouter::META_FLAG]) && empty($meta['fee_hop_forward_tx_hash'])) {
+                $retry = (new \App\Services\Agent\AgentWaFeeRouter($db, $pendingTx))->forwardIfNeeded($pending);
+                jsonOut([
+                    'success' => !empty($retry['success']),
+                    'already' => true,
+                    'tx_hash' => (string) ($pending['tx_hash'] ?? ''),
+                    'forward_tx_hash' => (string) ($retry['tx_hash'] ?? ''),
+                    'forward_ok' => !empty($retry['success']),
+                    'error' => empty($retry['success']) ? (string) ($retry['error'] ?? 'forward failed') : null,
+                    'whatsapp_url' => $waUrl,
+                ], !empty($retry['success']) ? 200 : 500);
+            }
             jsonOut([
                 'success' => true,
                 'already' => true,
@@ -217,6 +240,8 @@ if (isset($_GET['api']) && (string) $_GET['api'] === '1') {
         $pendingTx->updateStatus($pendingId, 'confirmed', $hash);
         $pendingTx->mergeMeta($pendingId, [
             'stellar_passkey_signed' => true,
+            'transfer_tx_hash' => $hash,
+            'transfer_completed_at' => gmdate('c'),
         ]);
         $userModel->clearPendingTransaction($phone);
 
@@ -239,7 +264,45 @@ if (isset($_GET['api']) && (string) $_GET['api'] === '1') {
             'explorer_url' => $explorer,
         ]);
 
-        if ($txType === 'offramp_stellar_centiiv' || $kind === 'stellar_centiiv_offramp') {
+        // Agent WhatsApp-fee hop: user paid escrow; forward net to final destination.
+        $feeHopForward = null;
+        if (!empty($meta[\App\Services\Agent\AgentWaFeeRouter::META_FLAG])) {
+            $freshPending = $pendingTx->findById($pendingId) ?? $pending;
+            $feeHopForward = (new \App\Services\Agent\AgentWaFeeRouter($db, $pendingTx))
+                ->forwardIfNeeded($freshPending);
+            if (!empty($feeHopForward['success']) && empty($feeHopForward['skipped'])) {
+                $net = (string) ($meta['net_amount'] ?? '');
+                $feeAmt = (string) ($meta['fee_amount'] ?? '');
+                $finalDest = (string) ($meta['final_destination'] ?? '');
+                $shortFinal = strlen($finalDest) > 12
+                    ? substr($finalDest, 0, 8) . '...' . substr($finalDest, -4)
+                    : $finalDest;
+                $fwdHash = (string) ($feeHopForward['tx_hash'] ?? '');
+                $fwdExplorer = (string) ($feeHopForward['explorer_url'] ?? $explorer);
+                $confirmBody = "✅ *Agent payment completed*\n\n" .
+                    "Forwarded: *{$net} {$asset}* to `{$shortFinal}`\n" .
+                    "WhatsApp fee kept: *{$feeAmt} {$asset}*\n";
+                if ($fwdExplorer !== '') {
+                    $whatsapp->sendCTAUrlButton($phone, $confirmBody, 'View forward tx', $fwdExplorer);
+                } else {
+                    $whatsapp->sendMessage($phone, $confirmBody . ($fwdHash !== '' ? "\nTx: `{$fwdHash}`" : ''));
+                }
+                $recipientUser = $userModel->findByStellarAddress($finalDest);
+                if (is_array($recipientUser)) {
+                    $toPhone = (string) ($recipientUser['phone_number'] ?? '');
+                    if ($toPhone !== '' && $toPhone !== $phone) {
+                        $fromLabel = !empty($user['username']) ? '*' . $user['username'] . '*' : 'a Sendra user';
+                        $whatsapp->sendMessage($toPhone, "💰 *You received {$net} {$asset}*\n\nFrom: {$fromLabel}");
+                    }
+                }
+            } elseif (empty($feeHopForward['success'])) {
+                $err = (string) ($feeHopForward['error'] ?? 'forward failed');
+                $whatsapp->sendMessage(
+                    $phone,
+                    "✅ Your passkey payment landed.\n⚠️ Sendra could not auto-forward the net amount yet ({$err}). Support will retry."
+                );
+            }
+        } elseif ($txType === 'offramp_stellar_centiiv' || $kind === 'stellar_centiiv_offramp') {
             $msg = "✅ *Stellar payout sent*\n\nDebited *{$pending['amount']} {$asset}* on Stellar.\nYou'll get a bank receipt when the transfer completes.";
             $whatsapp->sendCTAUrlButton($phone, $msg, 'View on Stellar', $explorer);
         } else {
@@ -317,6 +380,7 @@ $pageConfig = [
         <a class="btn wa show" href="<?= h($waUrl) ?>">Back to WhatsApp</a>
     <?php else: ?>
         <p id="hint">Opening your device authenticator…</p>
+        <div id="details" style="display:none;margin:12px 0;padding:12px;border:1px solid var(--border);border-radius:12px;background:#fafafa;font-size:.92rem;color:#344054;line-height:1.45;"></div>
         <div class="status" id="status"></div>
         <div class="err" id="err"></div>
         <button class="btn" id="sign-btn" type="button">Authenticate</button>
@@ -330,6 +394,7 @@ import '/stellar-passkey/confirm.js?v=<?= (int) $confirmJsVer ?>';
 
 const page = <?= json_encode($pageConfig, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
 const hint = document.getElementById('hint');
+const details = document.getElementById('details');
 const btn = document.getElementById('sign-btn');
 const statusEl = document.getElementById('status');
 const errEl = document.getElementById('err');
@@ -348,6 +413,30 @@ function showFallback(msg) {
   btn.classList.add('show');
   btn.disabled = false;
 }
+function shortAddr(a) {
+  a = String(a || '');
+  return a.length > 12 ? a.slice(0, 8) + '…' + a.slice(-4) : a;
+}
+function renderDetails(data) {
+  if (!details) return;
+  const cur = data.currency || 'USDC';
+  const hop = data.fee_hop;
+  let html = '';
+  if (hop && hop.net_amount) {
+    html =
+      '<strong>Send</strong> ' + hop.net_amount + ' ' + cur + '<br>' +
+      '<strong>To</strong> ' + shortAddr(hop.final_destination) + '<br>' +
+      '<strong>WhatsApp fee</strong> ' + hop.fee_amount + ' ' + cur + '<br>' +
+      '<strong>Total you sign</strong> ' + (hop.gross_amount || data.amount) + ' ' + cur + '<br>' +
+      '<span style="color:#667085">Fee is routed via Sendra, then the net amount is forwarded.</span>';
+  } else {
+    html =
+      '<strong>Amount</strong> ' + (data.amount || '') + ' ' + cur + '<br>' +
+      '<strong>To</strong> ' + shortAddr(data.recipient);
+  }
+  details.innerHTML = html;
+  details.style.display = 'block';
+}
 
 async function loadContext() {
   const res = await fetch(page.apiUrl, {
@@ -357,6 +446,7 @@ async function loadContext() {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.success) throw new Error(data.error || 'Could not load transaction');
+  renderDetails(data);
   return data;
 }
 

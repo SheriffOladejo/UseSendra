@@ -26,7 +26,9 @@ final class SolanaAddressStep extends AbstractStep
             $this->reply(
                 $ctx,
                 "That doesn't look like a Solana address.\n\n"
-                . "Paste the Solana address that should receive USDC after you pay Naira.\n\n"
+                . 'Paste the Solana address that should receive '
+                . strtoupper((string) $ctx->stateValue('asset', 'USDC'))
+                . " after you pay Naira.\n\n"
                 . '*cancel* stops.'
             );
 

@@ -13,6 +13,11 @@ final class PendingTransactionRepository
     {
     }
 
+    public function connection(): \PDO
+    {
+        return $this->db;
+    }
+
     /**
      * @param array<string, mixed> $data
      */

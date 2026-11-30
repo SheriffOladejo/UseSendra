@@ -189,8 +189,11 @@ final class SendraBoundlessPayRampService
         string $sourceCurrency,
         string $destinationCountry,
         string $amount,
-        string $transferMethod = 'MobileMoney:XOF'
+        string $transferMethod = 'mobile_money:XOF'
     ): array {
+        if ($transferMethod === 'mobile_money' || strcasecmp($transferMethod, 'MobileMoney:XOF') === 0) {
+            $transferMethod = 'mobile_money:XOF';
+        }
         $res = self::request('POST', '/transfers/quote', [
             'source_currency' => strtoupper($sourceCurrency),
             'destination_country' => strtoupper($destinationCountry),
@@ -231,14 +234,18 @@ final class SendraBoundlessPayRampService
         ?string $quoteId = null,
         ?string $idempotencyKey = null
     ): array {
-        $phone = (string) ($destination['phone'] ?? '');
+        $phone = (string) ($destination['phone'] ?? $destination['phoneNumber'] ?? '');
         if ($phone !== '' && !str_starts_with($phone, '+')) {
             $phone = '+' . ltrim($phone, '+');
         }
-        $name = trim((string) ($destination['name'] ?? 'MoMo User'));
+        $name = trim((string) ($destination['name'] ?? $destination['accountName'] ?? 'MoMo User'));
         $country = strtoupper((string) ($destination['country'] ?? ''));
         $institution = strtoupper((string) ($destination['institution'] ?? ''));
-        $method = (string) ($destination['transfer_method'] ?? 'mobile_money');
+        // Live corridors return `mobile_money:XOF` (not MobileMoney:XOF / bare mobile_money).
+        $method = (string) ($destination['transfer_method'] ?? 'mobile_money:XOF');
+        if ($method === 'mobile_money' || strcasecmp($method, 'MobileMoney:XOF') === 0) {
+            $method = 'mobile_money:XOF';
+        }
 
         $body = [
             'source_currency' => strtoupper($sourceCurrency),
@@ -251,6 +258,9 @@ final class SendraBoundlessPayRampService
                 'phone' => $phone,
                 'phoneNumber' => $phone,
                 'institution' => $institution,
+                // Some live providers reject MoMo unless a bank label is also present.
+                'bank_name' => $institution !== '' ? $institution : 'MTN',
+                'bankName' => $institution !== '' ? $institution : 'MTN',
             ],
         ];
         if ($quoteId !== null && $quoteId !== '') {
@@ -307,7 +317,7 @@ final class SendraBoundlessPayRampService
 
     /**
      * Issue NGN virtual account for an active, KYC-verified customer (dedicated).
-     * Prefer {@see createBankTransferCheckout()} for one-off XOF funding (temporary VA, no KYC).
+     * Fiat-first XOF funding prefers Centiiv VA → {@see fundBoundlessPayWalletFromCentiiv()}.
      */
     public static function createVirtualAccount(string $customerId, string $accountType = 'dedicated', ?string $accountName = null): array
     {
@@ -325,7 +335,7 @@ final class SendraBoundlessPayRampService
 
     /**
      * Temporary NGN virtual account bound to an exact amount (checkout bank_transfer).
-     * This is the BoundlessPay funding rail for XOF MoMo — no Centiiv pool.
+     * Legacy direct-funding path — preferred rail is Centiiv VA → BoundlessPay NGN wallet.
      *
      * @param array<string, mixed> $metadata
      * @param array{name?: string, email?: string, phone?: string}|null $customer
@@ -490,9 +500,14 @@ final class SendraBoundlessPayRampService
             return ['success' => false, 'error' => 'XOF amount too small'];
         }
 
-        // Probe to learn rate + fee shape.
+        // Probe with a known-good live floor (~₦4.5k+); live `rate` is often USD/XOF-shaped
+        // (~594), not NGN→XOF — always size from empirical destination_amount / amount.
         $probeNgn = max(10000.0, $targetXof * 3.0);
         $probe = self::quoteXofTransfer('NGN', $destinationCountry, self::decimalAmount($probeNgn), $transferMethod);
+        if (empty($probe['success'])) {
+            // Retry once at a safer live minimum if the probe amount was rejected.
+            $probe = self::quoteXofTransfer('NGN', $destinationCountry, '5000.00', $transferMethod);
+        }
         if (empty($probe['success'])) {
             return ['success' => false, 'error' => (string) ($probe['error'] ?? 'probe quote failed'), 'raw' => $probe['raw'] ?? null];
         }
@@ -500,43 +515,42 @@ final class SendraBoundlessPayRampService
         $probeAmt = (float) ($probe['amount'] ?? $probeNgn);
         $probeFee = (float) ($probe['fee'] ?? 0);
         $probeXof = (float) ($probe['destination_amount'] ?? 0);
-        $rate = (float) ($probe['rate'] ?? 0);
-        if ($rate <= 0 && $probeAmt > $probeFee && $probeXof > 0) {
-            $rate = $probeXof / ($probeAmt - $probeFee);
-        }
-        if ($rate <= 0) {
+        if ($probeAmt <= 0 || $probeXof <= 0) {
             return ['success' => false, 'error' => 'Could not derive XOF rate', 'raw' => $probe['raw'] ?? null];
         }
 
-        // feePct from probe (fee / amount); fall back to flat fee.
-        $feePct = $probeAmt > 0 ? ($probeFee / $probeAmt) : 0.0;
-        $estimate = ($targetXof / $rate);
-        if ($feePct > 0.0001 && $feePct < 0.2) {
-            $estimate = $estimate / (1.0 - $feePct);
-        } else {
-            $estimate = $estimate + $probeFee;
-        }
-        // Small buffer so we don't undershoot after rounding.
-        $estimate *= 1.01;
+        // Empirical NGN per XOF from the probe (ignores misleading API rate field).
+        $ngnPerXof = $probeAmt / $probeXof;
+        $estimate = $targetXof * $ngnPerXof * 1.01;
+        // Live corridor soft floor — quotes below ~₦4.45k often 503.
+        $estimate = max(4500.0, $estimate);
 
         $best = null;
-        for ($i = 0; $i < 4; $i++) {
+        for ($i = 0; $i < 5; $i++) {
             $q = self::quoteXofTransfer('NGN', $destinationCountry, self::decimalAmount($estimate), $transferMethod);
             if (empty($q['success'])) {
+                // Bump toward a working live band and retry.
+                if ($i < 4) {
+                    $estimate = max($estimate * 1.15, 5000.0);
+                    continue;
+                }
+
                 return ['success' => false, 'error' => (string) ($q['error'] ?? 'sizing quote failed'), 'raw' => $q['raw'] ?? null];
             }
             $gotXof = (float) ($q['destination_amount'] ?? 0);
             $best = $q;
             if ($gotXof + 0.5 >= $targetXof) {
                 // Close enough or overshoot — if far over, try slightly lower once.
-                if ($gotXof > $targetXof * 1.08 && $i < 3) {
+                if ($gotXof > $targetXof * 1.08 && $i < 4) {
                     $estimate *= ($targetXof / max($gotXof, 1e-9));
+                    $estimate = max(4500.0, $estimate);
                     continue;
                 }
                 break;
             }
             // Undershoot — scale up.
             $estimate *= ($targetXof / max($gotXof, 1e-9)) * 1.005;
+            $estimate = max(4500.0, $estimate);
         }
 
         if ($best === null) {
@@ -548,7 +562,7 @@ final class SendraBoundlessPayRampService
             'ngn_amount' => (float) ($best['amount'] ?? $estimate),
             'xof_amount' => (float) ($best['destination_amount'] ?? 0),
             'fee' => (float) ($best['fee'] ?? 0),
-            'rate' => (float) ($best['rate'] ?? $rate),
+            'rate' => (float) ($best['rate'] ?? 0),
             'quote_id' => (string) ($best['quote_id'] ?? ''),
             'raw' => $best['raw'] ?? $best,
         ];
@@ -625,6 +639,293 @@ final class SendraBoundlessPayRampService
             'data' => $data,
             'signing_secret' => $secret !== '' ? $secret : null,
             'existing' => false,
+        ];
+    }
+
+    /**
+     * Sendra platform markup (bps) on BoundlessPay NGN funding (Centiiv VA → BP wallet).
+     * Default 200 = 2%.
+     */
+    public static function sendraFeeBps(): int
+    {
+        $raw = trim((string) (
+            $_ENV['SENDRA_BOUNDLESSPAY_PLATFORM_FEE_BPS']
+            ?? getenv('SENDRA_BOUNDLESSPAY_PLATFORM_FEE_BPS')
+            ?: ($_ENV['SENDRA_PLATFORM_FEE_BPS'] ?? getenv('SENDRA_PLATFORM_FEE_BPS') ?: '200')
+        ));
+
+        return max(0, min(1000, is_numeric($raw) ? (int) $raw : 200));
+    }
+
+    /**
+     * Optional BoundlessPay NGN wallet deposit fee (bps). Default 0 until BP documents one.
+     */
+    public static function depositFeeBps(): int
+    {
+        $raw = trim((string) (
+            $_ENV['SENDRA_BOUNDLESSPAY_DEPOSIT_FEE_BPS']
+            ?? getenv('SENDRA_BOUNDLESSPAY_DEPOSIT_FEE_BPS')
+            ?: '0'
+        ));
+
+        return max(0, min(1000, is_numeric($raw) ? (int) $raw : 0));
+    }
+
+    /**
+     * BoundlessPay transfer / MoMo fee cushion (bps of NGN that must land on BP).
+     * Live quotes already include BP's returned fee in NGN sizing; this is an extra
+     * provision until BP publishes a stable fee schedule. Default 0.
+     */
+    public static function transferFeeBps(): int
+    {
+        $raw = trim((string) (
+            $_ENV['SENDRA_BOUNDLESSPAY_TRANSFER_FEE_BPS']
+            ?? getenv('SENDRA_BOUNDLESSPAY_TRANSFER_FEE_BPS')
+            ?: '0'
+        ));
+
+        return max(0, min(1000, is_numeric($raw) ? (int) $raw : 0));
+    }
+
+    /**
+     * BoundlessPay NGN wallet top-up account (users never see this — funded from Centiiv pool).
+     *
+     * @return array{account_number: string, bank_code: string, account_name: string, bank_name: string}
+     */
+    public static function boundlessPayFundingAccount(): array
+    {
+        $acct = trim((string) (
+            $_ENV['SENDRA_BOUNDLESSPAY_FUNDING_ACCOUNT']
+            ?? getenv('SENDRA_BOUNDLESSPAY_FUNDING_ACCOUNT')
+            ?: '1021129475'
+        ));
+        $code = trim((string) (
+            $_ENV['SENDRA_BOUNDLESSPAY_FUNDING_BANK_CODE']
+            ?? getenv('SENDRA_BOUNDLESSPAY_FUNDING_BANK_CODE')
+            ?: '090645'
+        ));
+        $name = trim((string) (
+            $_ENV['SENDRA_BOUNDLESSPAY_FUNDING_ACCOUNT_NAME']
+            ?? getenv('SENDRA_BOUNDLESSPAY_FUNDING_ACCOUNT_NAME')
+            ?: 'BOUNDLESS/UseSendra LTD'
+        ));
+        $bank = trim((string) (
+            $_ENV['SENDRA_BOUNDLESSPAY_FUNDING_BANK_NAME']
+            ?? getenv('SENDRA_BOUNDLESSPAY_FUNDING_BANK_NAME')
+            ?: 'Nombank MFB'
+        ));
+
+        return [
+            'account_number' => $acct,
+            'bank_code' => SendraCentiivRampService::normalizeCentiivBankCode($code),
+            'account_name' => $name !== '' ? $name : 'BOUNDLESS/UseSendra LTD',
+            'bank_name' => $bank !== '' ? $bank : 'Nombank MFB',
+        ];
+    }
+
+    /**
+     * Size user NGN pay-in for NGN already required on BoundlessPay (quote/payout amount).
+     * Stack: BP transfer fee cushion (bps) → deposit fee (bps) → Centiiv flat disburse → Sendra platform bps.
+     *
+     * @return array{
+     *   success: bool,
+     *   ngn_on_boundlesspay?: float,
+     *   ngn_after_bp_transfer_fee?: float,
+     *   transfer_to_boundlesspay_ngn?: float,
+     *   bp_transfer_fee_ngn?: float,
+     *   centiiv_disburse_fee_ngn?: float,
+     *   deposit_fee_ngn?: float,
+     *   sendra_fee_ngn?: float,
+     *   user_pay_ngn?: float,
+     *   transfer_fee_bps?: int,
+     *   deposit_fee_bps?: int,
+     *   sendra_fee_bps?: int,
+     *   error?: string
+     * }
+     */
+    public static function buildCentiivVaUserPayQuote(float $ngnOnBoundlessPay): array
+    {
+        $ngnOnBoundlessPay = round(max(0.0, $ngnOnBoundlessPay), 2);
+        if ($ngnOnBoundlessPay < 100) {
+            return ['success' => false, 'error' => 'NGN amount too small'];
+        }
+
+        $transferBps = self::transferFeeBps();
+        $depositBps = self::depositFeeBps();
+        $sendraBps = self::sendraFeeBps();
+
+        // Provision for BP transfer fee % (0 until documented): gross so net on BP = quote NGN.
+        $denTransfer = max(1, 10000 - $transferBps);
+        $ngnAfterBpTransferFee = round($ngnOnBoundlessPay * 10000 / $denTransfer, 2);
+        $bpTransferFeeNgn = round($ngnAfterBpTransferFee - $ngnOnBoundlessPay, 2);
+
+        $denDeposit = max(1, 10000 - $depositBps);
+        $transferToBp = round($ngnAfterBpTransferFee * 10000 / $denDeposit, 2);
+        $depositFeeNgn = round($transferToBp - $ngnAfterBpTransferFee, 2);
+        $centiivFee = SendraCentiivRampService::intermediaryBankDisburseFeeNgn($transferToBp);
+        $preSendra = $transferToBp + $centiivFee;
+        $userPay = round($preSendra * (10000 + $sendraBps) / 10000, 2);
+        $sendraFeeNgn = round($userPay - $preSendra, 2);
+
+        return [
+            'success' => true,
+            'ngn_on_boundlesspay' => $ngnOnBoundlessPay,
+            'ngn_after_bp_transfer_fee' => $ngnAfterBpTransferFee,
+            'transfer_to_boundlesspay_ngn' => $transferToBp,
+            'bp_transfer_fee_ngn' => $bpTransferFeeNgn,
+            'centiiv_disburse_fee_ngn' => $centiivFee,
+            'deposit_fee_ngn' => $depositFeeNgn,
+            'sendra_fee_ngn' => $sendraFeeNgn,
+            'user_pay_ngn' => $userPay,
+            'transfer_fee_bps' => $transferBps,
+            'deposit_fee_bps' => $depositBps,
+            'sendra_fee_bps' => $sendraBps,
+            'centiiv_collection_fee_ngn' => 0.0,
+        ];
+    }
+
+    /**
+     * Sendra Centiiv NGN pool → BoundlessPay NGN wallet (Nombank).
+     *
+     * @return array{success: bool, tracking_id?: string, amount_ngn?: float, account_number?: string, error?: string, raw?: mixed}
+     */
+    public static function fundBoundlessPayWalletFromCentiiv(
+        float $ngnAmount,
+        string $trackingId,
+        string $narration = 'Sendra BoundlessPay float'
+    ): array {
+        $ngnAmount = round(max(0.0, $ngnAmount), 2);
+        if ($ngnAmount < 100) {
+            return ['success' => false, 'error' => 'BoundlessPay funding amount too small'];
+        }
+        $trackingId = trim($trackingId);
+        // Centiiv disbursements require a UUID trackingId.
+        if ($trackingId === '' || !preg_match(
+            '/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i',
+            $trackingId
+        )) {
+            $trackingId = sprintf(
+                '%08x-%04x-%04x-%04x-%012x',
+                random_int(0, 0xffffffff),
+                random_int(0, 0xffff),
+                random_int(0, 0x0fff) | 0x4000,
+                random_int(0, 0x3fff) | 0x8000,
+                random_int(0, 0xffffffffffff)
+            );
+        }
+
+        $dest = self::boundlessPayFundingAccount();
+        $agg = new SendraCentiivRampService();
+        $res = $agg->disburseNgnToBank(
+            $dest['account_number'],
+            $dest['bank_code'],
+            $ngnAmount,
+            $trackingId,
+            $narration
+        );
+        if (empty($res['success'])) {
+            return [
+                'success' => false,
+                'tracking_id' => $trackingId,
+                'error' => (string) ($res['error'] ?? 'Centiiv→BoundlessPay disburse failed'),
+                'raw' => $res,
+            ];
+        }
+
+        return [
+            'success' => true,
+            'tracking_id' => $trackingId,
+            'amount_ngn' => $ngnAmount,
+            'account_number' => $dest['account_number'],
+            'raw' => $res['data'] ?? $res,
+        ];
+    }
+
+    /**
+     * Open Centiiv NGN virtual account for BoundlessPay corridor funding (all BP rails).
+     * After payment, webhook forwards NGN from Sendra Centiiv pool → BoundlessPay NGN wallet.
+     *
+     * @param array<string, mixed> $meta
+     * @return array{success: bool, centiiv_order_id?: ?string, bank?: ?array<string, mixed>, meta?: array<string, mixed>, error?: string, raw?: mixed}
+     */
+    public static function createCentiivVaFundingOrder(string $waPhone, float $payNgn, array $meta = []): array
+    {
+        $payNgn = round(max(0.0, $payNgn), 2);
+        if ($payNgn < 100) {
+            return ['success' => false, 'error' => 'Pay amount too small'];
+        }
+
+        $treasury = trim((string) (
+            $_ENV['SENDRA_CENTIIV_STELLAR_USDC_DEPOSIT']
+            ?? getenv('SENDRA_CENTIIV_STELLAR_USDC_DEPOSIT')
+            ?: ''
+        ));
+        if ($treasury === '') {
+            return ['success' => false, 'error' => 'Sendra treasury USDC deposit address not configured'];
+        }
+
+        $waPhone = preg_replace('/\D+/', '', $waPhone) ?? '';
+        $body = [
+            'fromAsset' => 'NGN',
+            'toAsset' => 'USDC',
+            'amount' => $payNgn,
+            'network' => 'STELLAR',
+            'destinationAddress' => $treasury,
+            'description' => 'Sendra WhatsApp BoundlessPay funding ' . $waPhone,
+            'sender' => [
+                'externalId' => SendraCentiivRampService::beneficiaryExternalIdFromWaPhone($waPhone),
+                'fullName' => trim((string) ($meta['account_name'] ?? '')) !== ''
+                    ? (string) $meta['account_name']
+                    : ('Sendra ' . $waPhone),
+            ],
+            'metadata' => array_merge([
+                'source' => 'sendra_whatsapp',
+                'user_phone' => $waPhone,
+                'sendra_ramp_kind' => 'boundlesspay_funding',
+                'payout_rail' => 'boundlesspay',
+                'funding_rail' => 'centiiv_va',
+                'pay_ngn' => $payNgn,
+            ], $meta),
+        ];
+
+        $agg = new SendraCentiivRampService();
+        $created = $agg->createOnrampRequest($body);
+        if (empty($created['success'])) {
+            return [
+                'success' => false,
+                'error' => (string) ($created['error'] ?? 'Centiiv VA create failed'),
+                'raw' => $created,
+            ];
+        }
+
+        $data = is_array($created['data'] ?? null) ? $created['data'] : [];
+        $orderId = SendraCentiivRampService::extractOrderId($data);
+        $bank = SendraCentiivRampService::extractVirtualBankAccount($data);
+        if ($bank === null && $orderId !== null && $orderId !== '') {
+            $fetched = $agg->getRequest($orderId);
+            if (!empty($fetched['success']) && is_array($fetched['data'] ?? null)) {
+                $full = $fetched['data'];
+                if (isset($full['data']) && is_array($full['data'])) {
+                    $full = $full['data'];
+                }
+                $bank = SendraCentiivRampService::extractVirtualBankAccount($full);
+                if ($orderId === null || $orderId === '') {
+                    $orderId = SendraCentiivRampService::extractOrderId($full);
+                }
+            }
+        }
+
+        return [
+            'success' => true,
+            'centiiv_order_id' => $orderId,
+            'bank' => $bank,
+            'meta' => array_merge($body['metadata'], [
+                'centiiv_order_id' => $orderId,
+                'virtual_bank' => $bank,
+                'kind' => 'boundlesspay_centiiv_va_funding',
+                'pay_ngn' => $payNgn,
+                'pay_ngn_display' => number_format($payNgn, 2, '.', ','),
+            ]),
         ];
     }
 }

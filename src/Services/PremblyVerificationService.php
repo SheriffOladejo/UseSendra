@@ -74,6 +74,21 @@ final class PremblyVerificationService
     }
 
     /**
+     * BVN matched against a live-captured face image (base64 or URL).
+     *
+     * @return array{success: bool, http_code: int, data: array<string, mixed>, raw: ?string, error: ?string}
+     */
+    public function verifyBvnWithFace(string $bvn, string $image): array
+    {
+        $digits = preg_replace('/\D+/', '', trim($bvn)) ?? '';
+
+        return $this->postJson('/verification/bvn_w_face', [
+            'number' => $digits,
+            'image' => $image,
+        ]);
+    }
+
+    /**
      * Standalone face liveness check on a live-captured image.
      *
      * @return array{success: bool, http_code: int, data: array<string, mixed>, raw: ?string, error: ?string}
@@ -82,6 +97,43 @@ final class PremblyVerificationService
     {
         return $this->postJson('/verification/biometrics/face/liveliness_check', [
             'image' => $image,
+        ]);
+    }
+
+    /**
+     * Nigerian driver's license image verification.
+     * Docs: POST /verification/drivers_license/image
+     *
+     * @return array{success: bool, http_code: int, data: array<string, mixed>, raw: ?string, error: ?string}
+     */
+    public function verifyDriversLicenseImage(
+        string $image,
+        string $number,
+        string $firstName,
+        string $lastName,
+        string $dob
+    ): array {
+        return $this->postJson('/verification/drivers_license/image', [
+            'image' => $image,
+            'number' => trim($number),
+            'first_name' => trim($firstName),
+            'last_name' => trim($lastName),
+            'dob' => trim($dob),
+        ]);
+    }
+
+    /**
+     * International passport registry lookup (number + NIN + DOB).
+     * Docs: POST /verification/national_passport
+     *
+     * @return array{success: bool, http_code: int, data: array<string, mixed>, raw: ?string, error: ?string}
+     */
+    public function verifyNationalPassport(string $passportNumber, string $nin, string $dob): array
+    {
+        return $this->postJson('/verification/national_passport', [
+            'number' => trim($passportNumber),
+            'nin' => preg_replace('/\D+/', '', trim($nin)) ?? '',
+            'dob' => trim($dob),
         ]);
     }
 

@@ -26,7 +26,7 @@ final class AmountStep extends AbstractStep
         if ($parsed === null) {
             $this->reply(
                 $ctx,
-                "Reply with amount and token, e.g. *5 USDC* or *1 USDT*.\n" .
+                "Reply with amount and token, e.g. *5 USDC*, *1 USDT*, or *5 USDC stellar*.\n" .
                 "Or cash out with:\n`send 1000 naira to 0123456789 GTBank`\n`send 500 zar to 1234567890 Absa`\n\nType *cancel* to stop."
             );
 
@@ -36,14 +36,20 @@ final class AmountStep extends AbstractStep
         $amountStr = $parsed['amount'];
         $asset = $parsed['asset'];
         $fiat = strtoupper((string) $ctx->stateValue('fiat', 'NGN'));
-
-        WalletChoice::prompt($ctx, "Cash out *{$amountStr} {$asset}* from which wallet?");
-
-        return StepResult::transition('sell', 'wallet', [
+        $state = [
             'fiat' => $fiat,
             'crypto_amount' => $amountStr,
             'asset' => $asset,
             'xof_country' => $ctx->stateValue('xof_country'),
-        ], ['action' => 'sell_wallet_prompt']);
+        ];
+
+        $chain = isset($parsed['chain']) ? (string) $parsed['chain'] : '';
+        if ($chain !== '') {
+            return (new WalletStep())->handle($ctx->withState($state)->withMessage($chain));
+        }
+
+        WalletChoice::prompt($ctx, "Cash out *{$amountStr} {$asset}* from which wallet?");
+
+        return StepResult::transition('sell', 'wallet', $state, ['action' => 'sell_wallet_prompt']);
     }
 }

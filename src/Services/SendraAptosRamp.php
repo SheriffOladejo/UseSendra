@@ -32,4 +32,29 @@ final class SendraAptosRamp
     {
         return self::mode() === self::DAYA && self::dayaConfigured();
     }
+
+    /**
+     * Temporary pause for Aptos swaps that would call 1Click.
+     * Daya Aptos and Centiiv Stellar/Arc are unaffected.
+     */
+    public static function oneClickMaintenanceActive(): bool
+    {
+        $raw = $_ENV['SENDRA_ONECLICK_MAINTENANCE'] ?? getenv('SENDRA_ONECLICK_MAINTENANCE');
+        $v = is_string($raw) ? strtolower(trim($raw)) : '';
+
+        return in_array($v, ['1', 'true', 'yes', 'on'], true);
+    }
+
+    public static function aptosOneClickPaused(): bool
+    {
+        return self::oneClickMaintenanceActive() && !self::usesDayaForAptos();
+    }
+
+    public static function oneClickPauseMessage(): string
+    {
+        return "🛠️ *Aptos buy and sell is paused*\n\n"
+            . "1Click is in scheduled maintenance, so new Aptos swaps are paused for now.\n"
+            . "Stellar and Arc still work.\n"
+            . 'Please try Aptos again shortly.';
+    }
 }

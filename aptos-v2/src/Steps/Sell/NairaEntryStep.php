@@ -35,9 +35,11 @@ final class NairaEntryStep extends AbstractStep
                 . "`send 50 ghs to 1234567890 Absa` (Ghana bank)\n"
                 . "`send 1000 kes to 254712345678` (M-Pesa)\n"
                 . "`send 1000 kes to 1234567890 Equity` (Kenya bank)\n"
+                . "`send 10000 tzs to 255712345678` (Tanzania MoMo)\n"
                 . "`send 500 zar to 1234567890 Absa`\n"
                 . "`send 5 usdc to ghs 1234567890 Absa`\n"
                 . "`send 5 usdc to kes 1234567890 Equity`\n"
+                . "`send 5 usdc to 255712345678` (Tanzania MoMo)\n"
                 . "`send 5 usdc to zar 1234567890 Capitec`"
             );
 
@@ -150,7 +152,7 @@ final class NairaEntryStep extends AbstractStep
                 'xof_country' => $country,
                 'dest_country' => $country,
                 'payout_rail' => $rail,
-                'funding_rail' => $rail === PayoutRailResolver::RAIL_KORA ? 'kora_wallet' : 'boundlesspay_va',
+                'funding_rail' => $rail === PayoutRailResolver::RAIL_KORA ? 'kora_wallet' : 'centiiv_va',
                 'kora_operator_slug' => $slug !== '' ? $slug : null,
             ], ['action' => 'sell_receiver_name_prompt']);
         }
@@ -173,6 +175,8 @@ final class NairaEntryStep extends AbstractStep
             'XOF', 'XAF' => 'CFA ',
             'KES' => 'KSh ',
             'GHS' => 'GH₵',
+            'TZS' => 'TSh ',
+            'EGP' => 'E£',
             default => '₦',
         };
 

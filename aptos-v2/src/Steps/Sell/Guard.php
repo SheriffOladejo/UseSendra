@@ -7,9 +7,12 @@ namespace AptosV2\Steps\Sell;
 use App\Services\SendraCentiivRampService;
 use App\Services\SendraOneClickService;
 use App\Services\WhatsAppService;
+use App\Models\User;
 use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
+use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Support\AptosBalanceService;
+use AptosV2\Support\CustodialMigration;
 use AptosV2\Support\WalletChoice;
 
 /**
@@ -33,6 +36,11 @@ final class Guard
             $whatsapp->sendMessage($ctx->from, $hold);
 
             return StepResult::complete(['action' => 'activity_hold']);
+        }
+
+        $pendingRepo = new PendingTransactionRepository($ctx->db());
+        if (CustodialMigration::interceptIfNeeded($whatsapp, new User($ctx->db()), $pendingRepo, $ctx->from, $ctx->user)) {
+            return StepResult::complete(['action' => 'migration_required']);
         }
 
         if (!self::prerequisitesOk($ctx, $whatsapp)) {

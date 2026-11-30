@@ -345,7 +345,7 @@ final class QuoteService
         array &$ctx,
         SendraCentiivRampService $agg
     ): bool {
-        unset($userRow, $agg); // Centiiv not used for BoundlessPay XOF funding.
+        unset($userRow, $agg); // Centiiv onramp VA is opened later; quote is BoundlessPay-priced.
         $country = strtoupper((string) ($ctx['xof_country'] ?? ''));
         if ($country === '') {
             $acct = preg_replace('/\D/', '', (string) ($ctx['preset_account'] ?? $ctx['account_number'] ?? '')) ?? '';
@@ -409,26 +409,55 @@ final class QuoteService
             return false;
         }
 
+        $payStack = SendraBoundlessPayRampService::buildCentiivVaUserPayQuote($ngnGross);
+        if (empty($payStack['success'])) {
+            $err = (string) ($payStack['error'] ?? 'Could not size Naira funding');
+            $this->whatsapp->sendMessage($from, "❌ Could not price this XOF MoMo payout right now.\n\n{$err}\n\nTry again shortly.");
+
+            return false;
+        }
+
         $sym = SendraCentiivRampService::currencySymbol('XOF');
         $ctx['is_direct_payout'] = true;
         $ctx['payout_rail'] = 'boundlesspay';
-        $ctx['funding_rail'] = 'boundlesspay_va';
+        // Prefer wallet funding when crypto is already chosen; VA otherwise.
+        $ctx['funding_rail'] = ((float) ($ctx['crypto_amount'] ?? 0) >= 0.01)
+            ? 'boundlesspay_wallet'
+            : 'centiiv_va';
         $ctx['xof_country'] = $country;
         $ctx['receive_ngn_display'] = number_format($xofOut, 0, '.', ',');
         $ctx['sendra_quoted_receive_ngn'] = $xofOut; // destination XOF
         $ctx['boundlesspay_quote_id'] = $quoteId;
         $ctx['boundlesspay_ngn_amount'] = $ngnGross;
+        $ctx['boundlesspay_transfer_ngn'] = (float) ($payStack['transfer_to_boundlesspay_ngn'] ?? $ngnGross);
         $ctx['boundlesspay_fee_ngn'] = $bpFee;
         $ctx['boundlesspay_rate'] = $bpRate;
         $ctx['boundlesspay_xof_amount'] = $xofOut;
+        $ctx['centiiv_va_pay_ngn'] = (float) ($payStack['user_pay_ngn'] ?? $ngnGross);
+        $ctx['boundlesspay_deposit_fee_ngn'] = (float) ($payStack['deposit_fee_ngn'] ?? 0);
+        $ctx['boundlesspay_sendra_fee_ngn'] = (float) ($payStack['sendra_fee_ngn'] ?? 0);
+        $ctx['boundlesspay_centiiv_disburse_fee_ngn'] = (float) ($payStack['centiiv_disburse_fee_ngn'] ?? 0);
+        $ctx['boundlesspay_transfer_fee_ngn'] = (float) ($payStack['bp_transfer_fee_ngn'] ?? 0);
+        $ctx['sendra_requested_ngn'] = (string) round($ngnGross, 2);
+        $ctx['sendra_intermediary_payout'] = '1';
         $rateUsdc = $cryptoAmount > 0 ? $xofOut / $cryptoAmount : 0.0;
         $ctx['rate_ngn_per_usdc'] = $rateUsdc;
         $ctx['rate_display'] = $rateUsdc > 0
             ? ($sym . number_format($rateUsdc, 2, '.', ',') . ' / ' . $asset)
             : ('₦' . number_format($ngnGross / max($xofOut, 1e-9), 2, '.', ',') . ' / XOF');
-        $ctx['fee_hint'] = $bpFee > 0
-            ? ('Payout fee ≈ ₦' . number_format($bpFee, 2, '.', ','))
-            : '';
+        $feeBits = [];
+        if ($bpFee > 0) {
+            $feeBits[] = 'Payout fee ≈ ₦' . number_format($bpFee, 2, '.', ',');
+        }
+        $sendraFee = (float) ($payStack['sendra_fee_ngn'] ?? 0);
+        $centiivFee = (float) ($payStack['centiiv_disburse_fee_ngn'] ?? 0);
+        if ($sendraFee > 0) {
+            $feeBits[] = 'Sendra ' . number_format((float) ($payStack['sendra_fee_bps'] ?? 0) / 100, 2, '.', ',') . '%';
+        }
+        if ($centiivFee > 0) {
+            $feeBits[] = 'Centiiv ₦' . number_format($centiivFee, 0, '.', ',');
+        }
+        $ctx['fee_hint'] = $feeBits !== [] ? implode(' · ', $feeBits) : '';
 
         return true;
     }

@@ -21,6 +21,8 @@ final class HelpStep extends AbstractStep
             "🎯 *Fund Polymarket* — `polymarket` or `polymarket 10 usdt`\n" .
             "📈 *Sell crypto* — `sell` or `sell 20 USDC`\n" .
             "💸 *Send Naira to bank* — `send 1000 naira to 0123456789 GTBank`\n" .
+            "🇹🇿 *Tanzania MoMo* — `send 10000 tzs to 255712345678`\n" .
+            "🇬🇭 *Ghana MoMo* — `send 50 ghs to 233241234567`\n" .
             "📤 *Send crypto* — `send 50 USDT to 0x…` or a Stellar `C…` / phone\n" .
             "🔄 *Swap* — `swap 2 USDT to USDC`\n" .
             "📥 *Deposit address* — `receive`\n" .

@@ -32,6 +32,18 @@ final class AssetStep extends AbstractStep
             return StepResult::stay(['action' => 'buy_asset_reprompt']);
         }
 
+        $walletState = [
+            'fiat' => 'NGN',
+            'pay_ngn' => (float) ($ctx->state['pay_ngn'] ?? $ctx->stateValue('pay_ngn', 0)),
+            'asset' => $asset,
+            'quote_mode' => 'naira',
+        ];
+
+        $presetChain = trim((string) $ctx->stateValue('preset_chain', ''));
+        if ($presetChain !== '') {
+            return FlowSupport::continueWithWallet($ctx, $walletState, $presetChain);
+        }
+
         WalletChoice::prompt(
             $ctx,
             "You'll buy *{$asset}*. Which wallet should receive it?",
@@ -41,11 +53,6 @@ final class AssetStep extends AbstractStep
             (new SendraDayaPolymarketService())->isConfigured()
         );
 
-        return StepResult::transition('buy', 'await_wallet', [
-            'fiat' => 'NGN',
-            'pay_ngn' => (float) ($ctx->state['pay_ngn'] ?? $ctx->stateValue('pay_ngn', 0)),
-            'asset' => $asset,
-            'quote_mode' => 'naira',
-        ], ['action' => 'buy_wallet_prompt']);
+        return StepResult::transition('buy', 'await_wallet', $walletState, ['action' => 'buy_wallet_prompt']);
     }
 }

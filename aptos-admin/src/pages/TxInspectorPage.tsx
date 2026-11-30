@@ -88,7 +88,6 @@ export function TxInspectorPage() {
 
   const [selectedTxHash, setSelectedTxHash] = useState<string | null>(null)
   const [inspectingTx, setInspectingTx] = useState(false)
-  const [chainFilter, setChainFilter] = useState<'all' | 'aptos' | 'stellar' | 'arc'>('all')
 
   // System Status state
   const [statusData, setStatusData] = useState<SystemStatusResponse | null>(null)
@@ -107,7 +106,6 @@ export function TxInspectorPage() {
     try {
       const res = await api.inspect(q)
       setData(res)
-      setChainFilter('all')
       if (res.history && res.history.length > 0) {
         setSelectedTxHash(res.history[0].txHash || res.history[0].id || null)
       }
@@ -228,29 +226,6 @@ export function TxInspectorPage() {
     }
     return { chain: 'Destination', decimals: 6, label: 'USDC' }
   }
-
-  const chainBadgeClass = (chain?: string) => {
-    const c = (chain || '').toLowerCase()
-    if (c === 'stellar') return 'bg-indigo-50 text-indigo-700 border-indigo-200'
-    if (c === 'arc') return 'bg-orange-50 text-orange-700 border-orange-200'
-    if (c === 'solana') return 'bg-violet-50 text-violet-700 border-violet-200'
-    return 'bg-sky-50 text-sky-700 border-sky-200'
-  }
-
-  const chainLabel = (chain?: string, fallback?: string) => {
-    if (fallback) return fallback
-    const c = (chain || '').toLowerCase()
-    if (c === 'stellar') return 'Stellar'
-    if (c === 'arc') return 'Arc'
-    if (c === 'solana') return 'Solana'
-    if (c === 'polygon') return 'Polygon'
-    if (c === 'aptos') return 'Aptos'
-    return chain || 'Unknown'
-  }
-
-  const filteredHistory =
-    data?.history?.filter((tx) => (chainFilter === 'all' ? true : (tx.chain || 'aptos') === chainFilter)) ??
-    []
 
   // Calculate 1Click conversion rate and fee
   const get1ClickRateAndFee = (oneClick: any) => {
@@ -589,7 +564,7 @@ export function TxInspectorPage() {
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Phone, Centiiv Order ID, 1Click address, or Aptos / Arc / Stellar tx hash..."
+                placeholder="Enter Phone Number (e.g. 2348164727987), Centiiv Order ID, 1Click Address, or Tx Hash..."
                 className="w-full rounded-2xl border border-gray-200 bg-white py-3.5 pl-12 pr-4 text-sm font-medium text-gray-900 placeholder:text-gray-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 shadow-sm"
               />
             </div>
@@ -633,23 +608,6 @@ export function TxInspectorPage() {
                   <span className="flex items-center gap-1.5 text-xs text-emerald-600 font-medium bg-emerald-50 px-3 py-1 rounded-full border border-emerald-200">
                     <RefreshCw className="h-3 w-3 animate-spin" /> Updating Cards...
                   </span>
-                )}
-                {(data.resolvedChain || data.offrampOutcome?.offramp_path) && (
-                  <div className="text-right">
-                    <div className="text-xs font-medium text-gray-400">Resolved Chain</div>
-                    <span
-                      className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-semibold ${chainBadgeClass(
-                        data.resolvedChain || undefined
-                      )}`}
-                    >
-                      {chainLabel(
-                        data.resolvedChain || undefined,
-                        data.offrampOutcome?.offramp_path
-                          ? data.offrampOutcome.offramp_path.replace(/_/g, ' ')
-                          : undefined
-                      )}
-                    </span>
-                  </div>
                 )}
                 {data.oneClick && (
                   <div className="text-right">
@@ -715,31 +673,11 @@ export function TxInspectorPage() {
                   <div className="flex justify-between border-b border-gray-50 pb-2">
                     <span className="text-gray-500">Aptos Address</span>
                     <CopyableText
-                      value={data.user.wallets?.aptos || data.user.wallet}
-                      displayValue={data.user.wallets?.aptosShort || data.user.walletShort}
+                      value={data.user.wallet}
+                      displayValue={data.user.walletShort}
                       className="text-xs font-medium text-gray-900"
                     />
                   </div>
-                  {(data.user.wallets?.stellar || data.user.wallets?.arc) && (
-                    <>
-                      <div className="flex justify-between border-b border-gray-50 pb-2">
-                        <span className="text-gray-500">Stellar Address</span>
-                        <CopyableText
-                          value={data.user.wallets?.stellar}
-                          displayValue={data.user.wallets?.stellarShort || '—'}
-                          className="text-xs font-medium text-gray-900"
-                        />
-                      </div>
-                      <div className="flex justify-between border-b border-gray-50 pb-2">
-                        <span className="text-gray-500">Arc Address</span>
-                        <CopyableText
-                          value={data.user.wallets?.arc}
-                          displayValue={data.user.wallets?.arcShort || '—'}
-                          className="text-xs font-medium text-gray-900"
-                        />
-                      </div>
-                    </>
-                  )}
                   <div className="flex justify-between">
                     <span className="text-gray-500">KYC Status</span>
                     <CopyableText
@@ -1140,7 +1078,7 @@ export function TxInspectorPage() {
           {/* User Recent Transactions History Table */}
           {data.history && data.history.length > 0 && (
             <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-              <div className="flex flex-col gap-4 border-b border-gray-100 pb-4 mb-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center justify-between border-b border-gray-100 pb-4 mb-4">
                 <div className="flex items-center gap-3">
                   <div className="rounded-xl bg-emerald-50 p-2.5 text-emerald-600">
                     <History className="h-5 w-5" />
@@ -1148,28 +1086,13 @@ export function TxInspectorPage() {
                   <div>
                     <h3 className="font-bold text-gray-900">User Transaction History</h3>
                     <p className="text-xs text-gray-500">
-                      {filteredHistory.length} of {data.history.length} transactions
-                      {chainFilter !== 'all' ? ` on ${chainLabel(chainFilter)}` : ''} · latest first. Click any row to
-                      inspect cards.
+                      {data.history.length} transactions listed from latest to oldest. Click any row to inspect cards.
                     </p>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {(['all', 'aptos', 'stellar', 'arc'] as const).map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() => setChainFilter(c)}
-                      className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
-                        chainFilter === c
-                          ? 'bg-emerald-600 text-white border-emerald-600'
-                          : 'bg-white text-gray-600 border-gray-200 hover:border-emerald-300 hover:text-emerald-700'
-                      }`}
-                    >
-                      {c === 'all' ? 'All chains' : chainLabel(c)}
-                    </button>
-                  ))}
-                </div>
+                <span className="text-xs font-semibold bg-emerald-50 text-emerald-700 px-3 py-1 rounded-full border border-emerald-200">
+                  Latest First
+                </span>
               </div>
 
               <div className="overflow-x-auto">
@@ -1177,23 +1100,15 @@ export function TxInspectorPage() {
                   <thead>
                     <tr className="border-b border-gray-200 text-xs font-semibold uppercase tracking-wider text-gray-400">
                       <th className="py-3 px-4">Transaction ID / Type</th>
-                      <th className="py-3 px-4">Chain</th>
                       <th className="py-3 px-4">Amount</th>
                       <th className="py-3 px-4">Status</th>
-                      <th className="py-3 px-4">Tx Hash</th>
+                      <th className="py-3 px-4">Aptos Tx Hash</th>
                       <th className="py-3 px-4">Date & Time</th>
                       <th className="py-3 px-4 text-right">Card Inspection</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {filteredHistory.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-8 text-center text-sm text-gray-400">
-                          No {chainLabel(chainFilter)} transactions in this history window.
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredHistory.map((tx, idx) => {
+                    {data.history.map((tx, idx) => {
                       const txKey = tx.txHash || tx.id
                       const isSelected = selectedTxHash && txKey && selectedTxHash === txKey
                       return (
@@ -1205,7 +1120,7 @@ export function TxInspectorPage() {
                               ? 'bg-emerald-50/80 border-l-4 border-emerald-500 font-semibold shadow-inner'
                               : 'hover:bg-gray-50/80'
                           }`}
-                          title="Click row to update Centiiv & chain cards for this transaction"
+                          title="Click row to update Centiiv & 1Click cards for this transaction"
                         >
                           <td className="py-3.5 px-4">
                             <CopyableText
@@ -1216,15 +1131,6 @@ export function TxInspectorPage() {
                             {tx.type && (
                               <div className="text-xs text-gray-500 uppercase">{tx.type}</div>
                             )}
-                          </td>
-                          <td className="py-3.5 px-4">
-                            <span
-                              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${chainBadgeClass(
-                                tx.chain
-                              )}`}
-                            >
-                              {chainLabel(tx.chain, tx.chainLabel)}
-                            </span>
                           </td>
                           <td className="py-3.5 px-4">
                             <CopyableText
@@ -1243,26 +1149,12 @@ export function TxInspectorPage() {
                             </span>
                           </td>
                           <td className="py-3.5 px-4 font-mono text-xs text-gray-600">
-                            <div className="flex items-center gap-1">
-                              <CopyableText
-                                value={tx.txHash}
-                                displayValue={
-                                  tx.txHash ? `${tx.txHash.slice(0, 8)}...${tx.txHash.slice(-6)}` : '—'
-                                }
-                              />
-                              {tx.explorerUrl && (
-                                <a
-                                  href={tx.explorerUrl}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="text-emerald-600 hover:text-emerald-700"
-                                  title={`Open on ${chainLabel(tx.chain, tx.chainLabel)} explorer`}
-                                >
-                                  <ExternalLink className="h-3.5 w-3.5" />
-                                </a>
-                              )}
-                            </div>
+                            <CopyableText
+                              value={tx.txHash}
+                              displayValue={
+                                tx.txHash ? `${tx.txHash.slice(0, 8)}...${tx.txHash.slice(-6)}` : '—'
+                              }
+                            />
                           </td>
                           <td className="py-3.5 px-4 text-xs text-gray-500">
                             {formatIsoDate(tx.createdAt)}
@@ -1281,8 +1173,7 @@ export function TxInspectorPage() {
                           </td>
                         </tr>
                       )
-                    })
-                    )}
+                    })}
                   </tbody>
                 </table>
               </div>

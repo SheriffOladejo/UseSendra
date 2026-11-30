@@ -6,6 +6,7 @@ namespace AptosV2\Services\Sell;
 
 use App\Controllers\AuthController;
 use App\Models\User;
+use App\Services\PinSecurityService;
 use App\Services\SendraCentiivRampService;
 use App\Services\SendraVoucherService;
 use App\Services\WhatsAppService;
@@ -78,19 +79,37 @@ final class PostPinExecutionService
             return PostPinResult::fail('Account not found.');
         }
 
+        $pinSecurity = new PinSecurityService($this->pendingTx->connection());
+        $hold = $pinSecurity->activeLockMessage($phone);
+        if ($hold !== null) {
+            if ($notifyWhatsAppOnWrongPin) {
+                $this->whatsapp->sendMessage($phone, $hold);
+            }
+
+            return PostPinResult::fail($this->webLockError($hold));
+        }
+
         if (!$this->userModel->verifyPin($phone, $pin)) {
             error_log('PIN_CONFIRM: pin_valid=NO');
-            if ($notifyWhatsAppOnWrongPin) {
+            $failure = $pinSecurity->recordWrongConfirmPin(
+                $phone,
+                $pendingId,
+                $this->pendingTx,
+                $this->userModel,
+                $this->whatsapp
+            );
+            if ($notifyWhatsAppOnWrongPin && empty($failure['locked'])) {
                 $this->whatsapp->sendMessage(
                     $phone,
-                    "❌ Wrong PIN. Please try again, or type *cancel* to abort."
+                    '❌ ' . ($failure['error'] ?? 'Wrong PIN. Please try again, or type *cancel* to abort.')
                 );
             }
 
-            return PostPinResult::fail('Wrong PIN. Please try again.');
+            return PostPinResult::fail((string) ($failure['error'] ?? 'Wrong PIN. Please try again.'));
         }
 
         error_log('PIN_CONFIRM: pin_valid=YES');
+        $pinSecurity->clearFailures($phone);
 
         $pendingId = trim($pendingId);
         if ($pendingId === '') {
@@ -333,6 +352,16 @@ final class PostPinExecutionService
             'offramp_arc_centiiv',
             'offramp_daya_aptos',
         ], true);
+    }
+
+    private function webLockError(string $whatsappHoldMessage): string
+    {
+        $plain = trim(strip_tags(str_replace(['*', '_', '`'], '', $whatsappHoldMessage)));
+        $plain = preg_replace('/\s+/', ' ', $plain) ?? $plain;
+
+        return $plain !== ''
+            ? $plain
+            : 'Transfers are locked after too many wrong PIN attempts. Try again after 24 hours.';
     }
 
     /**

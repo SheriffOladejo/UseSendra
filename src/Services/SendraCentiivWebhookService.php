@@ -1209,34 +1209,19 @@ final class SendraCentiivWebhookService
     }
 
     /**
-     * @deprecated BoundlessPay XOF funds via VA checkout; Centiiv must not create MoMo transfers.
-     *
-     * @param array<string, mixed> $event
-     * @param array<string, mixed> $norm
-     */
-    private function centiiv_sendra_trigger_boundlesspay_xof(
-        array $event,
-        array $norm,
-        string $phone,
-        string $orderLabel,
-        \PDO $aptosDb,
-        WhatsAppService $wa
-    ): bool {
-        unset($event, $norm, $phone, $aptosDb, $wa);
-        error_log(
-            'CENTIIV WEBHOOK sendra BoundlessPay: refused Centiiv-triggered MoMo for order '
-            . $orderLabel . ' (use BoundlessPay VA funding webhooks)'
-        );
-
-        return true;
-    }
-
-    /**
      * @param array<string, mixed> $event
      * @param array<string, mixed> $pendingMeta
      */
     private function centiiv_sendra_event_is_kora_momo(array $event, array $pendingMeta): bool
     {
+        // Prefer pending row (covers KES/GHS/TZS/EGP/…); event metadata often omits payout_rail.
+        if (\AptosV2\Support\PayoutRailResolver::isKoraRail($pendingMeta)) {
+            return true;
+        }
+        $meta = $this->centiiv_sendra_extract_metadata($event);
+        if ($meta !== [] && \AptosV2\Support\PayoutRailResolver::isKoraRail($meta)) {
+            return true;
+        }
         $rail = strtolower(trim((string) ($pendingMeta['payout_rail'] ?? '')));
         if ($rail === 'kora' || $rail === 'korapay') {
             return true;
@@ -1246,7 +1231,6 @@ final class SendraCentiivWebhookService
         if ($rail2 === 'kora' || $rail2 === 'korapay') {
             return true;
         }
-        $meta = $this->centiiv_sendra_extract_metadata($event);
         $rail3 = strtolower(trim((string) ($meta['payout_rail'] ?? '')));
 
         return $rail3 === 'kora' || $rail3 === 'korapay';
@@ -1255,20 +1239,247 @@ final class SendraCentiivWebhookService
     /**
      * @param array<string, mixed> $meta
      */
+    private function centiiv_sendra_meta_payout_rail(array $meta): string
+    {
+        $rail = strtolower(trim((string) ($meta['payout_rail'] ?? '')));
+        if ($rail !== '') {
+            return $rail;
+        }
+        $sellCtx = is_array($meta['sell_ctx'] ?? null) ? $meta['sell_ctx'] : [];
+
+        return strtolower(trim((string) ($sellCtx['payout_rail'] ?? '')));
+    }
+
+    /**
+     * @param array<string, mixed> $meta
+     */
     private function centiiv_sendra_event_is_kora_centiiv_va(array $meta): bool
     {
-        $funding = strtolower(trim((string) ($meta['funding_rail'] ?? '')));
-        if ($funding === 'centiiv_va') {
-            return true;
-        }
         $kind = strtolower(trim((string) ($meta['kind'] ?? $meta['sendra_ramp_kind'] ?? '')));
         if (in_array($kind, ['kora_centiiv_va_funding', 'kora_funding'], true)) {
+            return true;
+        }
+        $rail = $this->centiiv_sendra_meta_payout_rail($meta);
+        if ($rail !== 'kora' && $rail !== 'korapay') {
+            return false;
+        }
+        $funding = strtolower(trim((string) ($meta['funding_rail'] ?? '')));
+        if ($funding === 'centiiv_va') {
             return true;
         }
         $sellCtx = is_array($meta['sell_ctx'] ?? null) ? $meta['sell_ctx'] : [];
         $funding2 = strtolower(trim((string) ($sellCtx['funding_rail'] ?? '')));
 
         return $funding2 === 'centiiv_va';
+    }
+
+    /**
+     * BoundlessPay corridors funded via Centiiv NGN VA (all BP rails).
+     *
+     * @param array<string, mixed> $meta
+     */
+    private function centiiv_sendra_event_is_boundlesspay_centiiv_va(array $meta): bool
+    {
+        $kind = strtolower(trim((string) ($meta['kind'] ?? $meta['sendra_ramp_kind'] ?? '')));
+        if (in_array($kind, ['boundlesspay_centiiv_va_funding', 'boundlesspay_funding'], true)) {
+            return true;
+        }
+        $rail = $this->centiiv_sendra_meta_payout_rail($meta);
+        if ($rail !== 'boundlesspay' && $rail !== 'boundless') {
+            return false;
+        }
+        $funding = strtolower(trim((string) ($meta['funding_rail'] ?? '')));
+        if ($funding === 'centiiv_va' || $funding === 'centiiv') {
+            return true;
+        }
+        $sellCtx = is_array($meta['sell_ctx'] ?? null) ? $meta['sell_ctx'] : [];
+        $funding2 = strtolower(trim((string) ($sellCtx['funding_rail'] ?? '')));
+
+        return $funding2 === 'centiiv_va' || $funding2 === 'centiiv';
+    }
+
+    /**
+     * Centiiv NGN VA paid → fund BoundlessPay NGN wallet → create XOF MoMo.
+     *
+     * @param array<string, mixed> $event
+     * @param array<string, mixed> $norm
+     * @param array<string, mixed> $pendingMeta
+     */
+    private function centiiv_sendra_trigger_boundlesspay_xof(
+        array $event,
+        array $norm,
+        string $phone,
+        string $orderLabel,
+        \PDO $aptosDb,
+        WhatsAppService $wa,
+        array $pendingMeta
+    ): bool {
+        unset($event, $norm);
+        $meta = $pendingMeta;
+        if (is_array($pendingMeta['sell_ctx'] ?? null)) {
+            $meta = array_merge($pendingMeta['sell_ctx'], $pendingMeta);
+        }
+        if (!empty($meta['boundlesspay_transfer_id']) || !empty($meta['boundlesspay_disburse_started'])) {
+            error_log('CENTIIV WEBHOOK BoundlessPay: already started for order ' . $orderLabel);
+
+            return true;
+        }
+
+        $repo = new \AptosV2\Persistence\PendingTransactionRepository($aptosDb);
+        $row = $this->centiiv_sendra_find_pending_row_for_order($aptosDb, $orderLabel);
+        $pendingId = is_array($row) ? (string) ($row['id'] ?? '') : '';
+        if ($pendingId === '') {
+            $pendingId = trim((string) ($meta['sendra_pending_id'] ?? $meta['boundlesspay_pending_id'] ?? ''));
+        }
+        if ($pendingId !== '') {
+            $repo->mergeMeta($pendingId, [
+                'boundlesspay_disburse_started' => true,
+                'boundlesspay_disburse_started_at' => gmdate('c'),
+            ]);
+            $fresh = $repo->findById($pendingId);
+            if (is_array($fresh)) {
+                $freshMeta = [];
+                $raw = (string) ($fresh['human_description'] ?? '');
+                if ($raw !== '') {
+                    $decoded = json_decode($raw, true);
+                    if (is_array($decoded)) {
+                        $freshMeta = $decoded;
+                    }
+                }
+                $meta = array_merge($meta, $freshMeta);
+                if (is_array($freshMeta['sell_ctx'] ?? null)) {
+                    $meta = array_merge($freshMeta['sell_ctx'], $meta);
+                }
+            }
+        }
+
+        $transferNgn = (float) ($meta['boundlesspay_transfer_ngn'] ?? 0);
+        if ($transferNgn < 100) {
+            $netNgn = (float) ($meta['boundlesspay_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
+            if ($netNgn >= 100) {
+                $den = max(1, 10000 - SendraBoundlessPayRampService::depositFeeBps());
+                $transferNgn = round($netNgn * 10000 / $den, 2);
+            }
+        }
+        if ($transferNgn < 100) {
+            $err = 'BoundlessPay funding amount missing';
+            error_log('CENTIIV WEBHOOK BoundlessPay funding skipped order=' . $orderLabel . ' err=' . $err);
+            if ($pendingId !== '') {
+                $repo->mergeMeta($pendingId, [
+                    'boundlesspay_funding_error' => $err,
+                    'boundlesspay_disburse_started' => false,
+                ]);
+            }
+
+            return false;
+        }
+
+        if ($phone !== '' && empty($meta['boundlesspay_funding_tracking_id'])) {
+            $wa->sendMessage(
+                $phone,
+                "✅ *Naira payment received*\n\n"
+                . "Order `{$orderLabel}` — funding MoMo payout now…"
+            );
+        }
+
+        if (empty($meta['boundlesspay_funding_tracking_id'])) {
+            $fund = SendraBoundlessPayRampService::fundBoundlessPayWalletFromCentiiv(
+                $transferNgn,
+                $this->centiiv_sendra_new_disburse_tracking_uuid(),
+                'Sendra BoundlessPay MoMo ' . $phone
+            );
+            if (empty($fund['success'])) {
+                $err = (string) ($fund['error'] ?? 'Could not fund BoundlessPay');
+                error_log('CENTIIV WEBHOOK BoundlessPay funding failed order=' . $orderLabel . ' err=' . $err);
+                if ($pendingId !== '') {
+                    $repo->mergeMeta($pendingId, [
+                        'boundlesspay_funding_error' => $err,
+                        'boundlesspay_disburse_error' => $err,
+                        'boundlesspay_disburse_failed_at' => gmdate('c'),
+                        'boundlesspay_disburse_started' => false,
+                    ]);
+                }
+                if ($phone !== '') {
+                    $wa->sendMessage(
+                        $phone,
+                        "❌ MoMo payout could not be funded after your Naira payment.\n\n"
+                        . "{$err}\n\nSupport: support@usesendra.com (ref `{$orderLabel}`)"
+                    );
+                }
+
+                return false;
+            }
+            if ($pendingId !== '') {
+                $repo->mergeMeta($pendingId, [
+                    'boundlesspay_funding_tracking_id' => (string) ($fund['tracking_id'] ?? ''),
+                    'boundlesspay_funding_amount_ngn' => $transferNgn,
+                    'boundlesspay_funding_at' => gmdate('c'),
+                    'funding_rail' => 'centiiv_va',
+                    'awaiting_centiiv_va_deposit' => false,
+                ]);
+            }
+            $meta['boundlesspay_funding_tracking_id'] = (string) ($fund['tracking_id'] ?? '');
+            // Brief settle window for Nombank → BoundlessPay NGN wallet.
+            usleep(2500000);
+        }
+
+        if ($pendingId === '') {
+            error_log('CENTIIV WEBHOOK BoundlessPay: no pending id for order ' . $orderLabel);
+
+            return false;
+        }
+
+        $result = SendraBoundlessPayOrchestrator::triggerXofPayoutAfterCentiivNgn(
+            $aptosDb,
+            $pendingId,
+            $meta,
+            is_array($row) ? $row : [],
+            $transferNgn
+        );
+        if (empty($result['success'])) {
+            $err = (string) ($result['error'] ?? 'BoundlessPay payout failed');
+            error_log('CENTIIV WEBHOOK BoundlessPay transfer failed order=' . $orderLabel . ' err=' . $err);
+            $repo->mergeMeta($pendingId, [
+                'boundlesspay_disburse_error' => $err,
+                'boundlesspay_disburse_failed_at' => gmdate('c'),
+            ]);
+            if ($phone !== '') {
+                $wa->sendMessage(
+                    $phone,
+                    "❌ MoMo payout could not be completed after funding.\n\n"
+                    . "{$err}\n\nSupport: support@usesendra.com (ref `{$orderLabel}`)"
+                );
+            }
+
+            return false;
+        }
+
+        $ref = (string) ($result['reference'] ?? $result['transfer_id'] ?? '');
+        $destAmt = (float) ($result['destination_amount'] ?? 0);
+        $repo->mergeMeta($pendingId, [
+            'boundlesspay_disburse_status' => 'submitted',
+            'status_hint' => 'boundlesspay_submitted',
+            'awaiting_centiiv_va_deposit' => false,
+        ]);
+        if ($phone !== '' && empty($result['already'])) {
+            $amtLabel = $destAmt > 0
+                ? (number_format($destAmt, 0, '.', ',') . ' XOF')
+                : 'XOF';
+            $wa->sendMessage(
+                $phone,
+                "✅ *MoMo payout submitted*\n\n"
+                . "Amount: *{$amtLabel}*\n"
+                . ($ref !== '' ? "Ref: `{$ref}`\n" : '')
+                . 'You will get a receipt when it completes.'
+            );
+        }
+        error_log(
+            'CENTIIV WEBHOOK BoundlessPay payout submitted order=' . $orderLabel
+            . ' transfer=' . (string) ($result['transfer_id'] ?? '')
+            . ' ref=' . $ref
+        );
+
+        return true;
     }
 
     /**
@@ -1325,16 +1536,11 @@ final class SendraCentiivWebhookService
             }
         }
         if ($transferNgn >= 100 && empty($meta['kora_funding_tracking_id'])) {
-            if ($phone !== '') {
-                $wa->sendMessage(
-                    $phone,
-                    "✅ *Naira payment received*\n\n"
-                    . "Order `{$orderLabel}` — funding MoMo payout now…"
-                );
-            }
+            // No mid-flow WA — user gets the receipt when payout completes (errors still notified).
+            // Empty trackingId → fundKoraReservedFromCentiiv generates a UUID (Centiiv requirement).
             $fund = SendraKoraRampService::fundKoraReservedFromCentiiv(
                 $transferNgn,
-                'kora-fund-' . preg_replace('/[^a-zA-Z0-9\-]/', '', $orderLabel),
+                '',
                 'Sendra Kora MoMo ' . $phone
             );
             if (empty($fund['success'])) {
@@ -1404,16 +1610,8 @@ final class SendraCentiivWebhookService
                 'awaiting_centiiv_va_deposit' => false,
             ]);
         }
+        // Skip mid-flow "submitted" text — send receipt only.
         if ($phone !== '') {
-            $amtLabel = $destAmt > 0 ? (number_format($destAmt, 2, '.', ',') . ' ' . $destCcy) : $destCcy;
-            $isBank = strtolower((string) ($meta['kora_payout_type'] ?? '')) === 'bank_account';
-            $title = $isBank ? 'Bank payout submitted' : 'MoMo payout submitted';
-            $wa->sendMessage(
-                $phone,
-                "✅ *{$title}*\n\n"
-                . "Amount: *{$amtLabel}*\n"
-                . ($ref !== '' ? "Ref: `{$ref}`\n" : '')
-            );
             $this->centiiv_sendra_send_kora_receipt($wa, $phone, $result, $meta, $row, $pendingId, $repo);
         }
         error_log('CENTIIV WEBHOOK Kora payout submitted order=' . $orderLabel . ' ref=' . $ref);
@@ -1820,6 +2018,27 @@ final class SendraCentiivWebhookService
                     $pendingForBuy = is_array($pendingMeta) ? $pendingMeta : [];
                     $mergedBuyMeta = array_merge($pendingForBuy, $meta);
 
+                    // BoundlessPay NGN VA funding: user paid Centiiv VA → fund BP wallet → MoMo.
+                    if ($this->centiiv_sendra_event_is_boundlesspay_centiiv_va($mergedBuyMeta)) {
+                        $bpOk = $this->centiiv_sendra_trigger_boundlesspay_xof(
+                            $event,
+                            $norm,
+                            $phone,
+                            $orderLabel,
+                            $aptosDb,
+                            $wa,
+                            $mergedBuyMeta
+                        );
+                        $notifyOk = $bpOk;
+                        if ($bpOk) {
+                            $this->centiiv_sendra_mark_onramp_paid($aptosDb, $orderLabel);
+                        } else {
+                            error_log('CENTIIV WEBHOOK sendra: BoundlessPay Centiiv VA → MoMo failed order=' . $orderLabel);
+                        }
+
+                        return;
+                    }
+
                     // Kora MoMo NGN VA funding: user paid Centiiv VA → fund Kora reserved → MoMo.
                     if ($this->centiiv_sendra_event_is_kora_centiiv_va($mergedBuyMeta)) {
                         $onrampCrypto = SendraCentiivRampService::extractOnrampCryptoAtCentiiv(
@@ -1911,15 +2130,23 @@ final class SendraCentiivWebhookService
 
                     if ($this->centiiv_sendra_is_intermediary_offramp_event($event)) {
                         $pendingMetaForRail = is_array($pendingMeta) ? $pendingMeta : [];
-                        // BoundlessPay XOF funds via BP VA checkout — Centiiv must not trigger MoMo or disburse.
+                        // BoundlessPay wallet path: Centiiv USDC→NGN pool → fund BP wallet → MoMo.
                         if (SendraBoundlessPayWebhookService::isBoundlessPayXofRail($pendingMetaForRail)
                             || $this->centiiv_sendra_event_is_boundlesspay_xof($event, $pendingMetaForRail)
                         ) {
-                            error_log(
-                                'CENTIIV WEBHOOK sendra: BoundlessPay XOF rail — skipping Centiiv intermediary '
-                                . '(funding is BoundlessPay VA) order=' . $orderLabel
+                            $bpOk = $this->centiiv_sendra_trigger_boundlesspay_xof(
+                                $event,
+                                $norm,
+                                $phone,
+                                $orderLabel,
+                                $aptosDb,
+                                $wa,
+                                $pendingMetaForRail
                             );
-                            $notifyOk = true;
+                            $notifyOk = $bpOk;
+                            if (!$bpOk) {
+                                error_log('CENTIIV WEBHOOK sendra: BoundlessPay wallet → MoMo failed order=' . $orderLabel);
+                            }
 
                             return;
                         }
@@ -1953,14 +2180,13 @@ final class SendraCentiivWebhookService
                         return;
                     }
 
-                    // XOF MoMo receipts + payouts belong to BoundlessPay (VA funding → createXofTransfer).
-                    // Do not send a Centiiv bank/MoMo receipt for BoundlessPay-rail sells.
+                    // BoundlessPay MoMo receipts come from BoundlessPay transfer.completed webhooks.
                     $pendingMetaForRail = is_array($pendingMeta) ? $pendingMeta : [];
                     if (SendraBoundlessPayWebhookService::isBoundlessPayXofRail($pendingMetaForRail)
                         || $this->centiiv_sendra_event_is_boundlesspay_xof($event, $pendingMetaForRail)
                     ) {
                         error_log(
-                            'CENTIIV WEBHOOK sendra: BoundlessPay XOF rail — deferring to BoundlessPay webhooks for order '
+                            'CENTIIV WEBHOOK sendra: BoundlessPay rail — deferring receipt to BoundlessPay webhooks for order '
                             . $orderLabel
                         );
                         $notifyOk = true;
@@ -2458,7 +2684,9 @@ final class SendraCentiivWebhookService
             }
 
             $earlyMeta = $this->centiiv_sendra_extract_metadata($event);
-            if ($this->centiiv_sendra_event_is_kora_centiiv_va($earlyMeta)) {
+            if ($this->centiiv_sendra_event_is_kora_centiiv_va($earlyMeta)
+                || $this->centiiv_sendra_event_is_boundlesspay_centiiv_va($earlyMeta)
+            ) {
                 // VA details already sent by sell ExecutionService; do not open a buy pending.
                 return;
             }

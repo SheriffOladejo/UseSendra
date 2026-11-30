@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Daily MySQL dumps for Sendra (Aptos + Logistics).
 # Usage (cron):
-#   /var/www/sendra/app/scripts/db_dump_daily.sh
+#   /var/www/sendra/wallet/scripts/db_dump_daily.sh
 
-ROOT_DIR="/var/www/sendra/app"
+ROOT_DIR="/var/www/sendra/wallet"
 ENV_FILE="${ROOT_DIR}/.env"
 
 if [[ -f "${ENV_FILE}" ]]; then

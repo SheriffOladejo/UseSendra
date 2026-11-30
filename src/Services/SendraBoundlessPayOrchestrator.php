@@ -8,18 +8,15 @@ use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Support\XofCorridorCatalog;
 
 /**
- * After BoundlessPay NGN VA / checkout funding settles, create the XOF MoMo transfer.
- *
- * Role split: BoundlessPay owns both NGN funding (temporary VA checkout) and XOF MoMo payout.
- * Centiiv is not on this rail.
+ * After NGN lands on BoundlessPay (Centiiv→BP wallet, or legacy checkout VA), create XOF MoMo.
  */
 final class SendraBoundlessPayOrchestrator
 {
     /**
-     * Preferred entry: NGN landed on BoundlessPay VA / checkout → XOF MoMo.
+     * Create XOF MoMo after BoundlessPay NGN float is funded.
      *
      * @param array<string, mixed> $pendingMeta
-     * @param array<string, mixed> $fundingObject Deposit or checkout_session object (optional)
+     * @param array<string, mixed> $fundingObject Deposit / checkout / Centiiv order object (optional)
      * @return array{success: bool, transfer_id?: string, reference?: string, error?: string, already?: bool, status?: string, destination_amount?: string}
      */
     public static function triggerXofPayoutAfterVaFunding(
@@ -68,13 +65,24 @@ final class SendraBoundlessPayOrchestrator
         }
 
         $quotedNgn = self::resolveQuotedNgn($pendingMeta, $sellCtx);
-        if ($receivedNgn === null || $receivedNgn <= 0) {
-            $receivedNgn = self::resolveReceivedNgn($fundingObject);
+        $fundingRail = strtolower(trim((string) (
+            $pendingMeta['funding_rail']
+            ?? $sellCtx['funding_rail']
+            ?? ''
+        )));
+        // Centiiv VA path: spend the NGN we just floated onto BoundlessPay (not user pay-in).
+        if ($fundingRail === 'centiiv_va' || $fundingRail === 'centiiv') {
+            if ($receivedNgn === null || $receivedNgn <= 0) {
+                $receivedNgn = $quotedNgn;
+            }
+        } else {
+            if ($receivedNgn === null || $receivedNgn <= 0) {
+                $receivedNgn = self::resolveReceivedNgn($fundingObject);
+            }
+            if ($receivedNgn === null || $receivedNgn <= 0) {
+                $receivedNgn = $quotedNgn;
+            }
         }
-        if ($receivedNgn === null || $receivedNgn <= 0) {
-            $receivedNgn = $quotedNgn;
-        }
-        // Prefer settled NGN from VA/checkout; fall back to quoted funding amount.
         $ngnAmount = $receivedNgn > 0 ? $receivedNgn : $quotedNgn;
         if ($ngnAmount < 100) {
             return ['success' => false, 'error' => 'NGN amount too low for BoundlessPay transfer: ' . $ngnAmount];
@@ -106,7 +114,7 @@ final class SendraBoundlessPayOrchestrator
                 'phone' => $phone,
                 'name' => $name,
                 'institution' => $institution,
-                'transfer_method' => 'mobile_money',
+                'transfer_method' => $method,
             ],
             $quoteId !== '' ? $quoteId : null,
             $idem
@@ -118,10 +126,12 @@ final class SendraBoundlessPayOrchestrator
 
         $transferId = (string) ($created['transfer_id'] ?? '');
         $reference = (string) ($created['reference'] ?? '');
+        $resolvedFunding = $fundingRail !== '' ? $fundingRail : 'boundlesspay_va';
         $patch = array_filter([
             'payout_rail' => 'boundlesspay',
-            'funding_rail' => 'boundlesspay_va',
+            'funding_rail' => $resolvedFunding,
             'awaiting_boundlesspay_deposit' => false,
+            'awaiting_centiiv_va_deposit' => false,
             'boundlesspay_deposit_settled' => true,
             'boundlesspay_transfer_id' => $transferId !== '' ? $transferId : null,
             'boundlesspay_reference' => $reference !== '' ? $reference : null,
@@ -150,7 +160,7 @@ final class SendraBoundlessPayOrchestrator
             . ' pending=' . $pendingId
             . ' ngn=' . $ngnAmount
             . ' country=' . $country
-            . ' funding=va'
+            . ' funding=' . $resolvedFunding
         );
 
         return [
@@ -163,7 +173,7 @@ final class SendraBoundlessPayOrchestrator
     }
 
     /**
-     * @deprecated Use triggerXofPayoutAfterVaFunding — Centiiv NGN pool is no longer on this rail.
+     * After Centiiv VA deposit + Centiiv→BoundlessPay wallet float, create XOF MoMo.
      *
      * @param array<string, mixed> $pendingMeta
      * @param array<string, mixed> $centiivOrderData
@@ -176,6 +186,8 @@ final class SendraBoundlessPayOrchestrator
         array $centiivOrderData,
         ?float $receivedNgn = null
     ): array {
+        $pendingMeta['funding_rail'] = 'centiiv_va';
+
         return self::triggerXofPayoutAfterVaFunding($db, $pendingId, $pendingMeta, $centiivOrderData, $receivedNgn);
     }
 
@@ -239,6 +251,17 @@ final class SendraBoundlessPayOrchestrator
             return '';
         }
 
+        // Normalize trunk-zero after dial code (e.g. 2290197… → +229197…).
+        foreach (XofCorridorCatalog::dialCodes() as $dial) {
+            if (str_starts_with($digits, $dial)) {
+                $national = substr($digits, strlen($dial));
+                $national = ltrim($national, '0');
+                if ($national !== '') {
+                    return '+' . $dial . $national;
+                }
+            }
+        }
+
         return '+' . ltrim($digits, '0');
     }
 
@@ -297,6 +320,8 @@ final class SendraBoundlessPayOrchestrator
         foreach ([
             $meta['boundlesspay_ngn_amount'] ?? null,
             $sellCtx['boundlesspay_ngn_amount'] ?? null,
+            $meta['boundlesspay_transfer_ngn'] ?? null,
+            $sellCtx['boundlesspay_transfer_ngn'] ?? null,
             $meta['centiiv_ngn_leg'] ?? null,
             $sellCtx['centiiv_ngn_leg'] ?? null,
             $meta['sendra_requested_ngn'] ?? null,

@@ -241,7 +241,9 @@ final class SendraBuyQuoteWorkerService
         $wa = $this->whatsappForPhone($phone, $existingCtx);
 
         $body = '❌ No buy rate available right now.';
-        if ($err === 'min_ngn') {
+        if ($err === 'oneclick_maintenance') {
+            $body = SendraAptosRamp::oneClickPauseMessage();
+        } elseif ($err === 'min_ngn') {
             $minNgn = SendraBuyRampService::buyMinNgn();
             $body = "❌ Minimum buy is about *₦" . number_format($minNgn, 0, '.', ',') . "*.\n\nTry *buy {$minNgn}* or more.";
         } elseif (preg_match('/no liquidity|no rail|no route|liquidity provider/i', $err)) {

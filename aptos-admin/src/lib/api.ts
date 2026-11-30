@@ -143,25 +143,14 @@ export type SupportTicketsResponse = {
   }>
 }
 
-export type InspectorChain = 'aptos' | 'stellar' | 'arc' | 'solana' | 'polygon' | string
-
 export type InspectorResponse = {
   query: string
-  resolvedChain?: InspectorChain | null
   user: {
     id: number
     name: string
     phone: string
     wallet: string
     walletShort: string
-    wallets?: {
-      aptos?: string
-      aptosShort?: string
-      stellar?: string
-      stellarShort?: string
-      arc?: string
-      arcShort?: string
-    }
     kycTier: string
     createdAt: string
   } | null
@@ -184,12 +173,6 @@ export type InspectorResponse = {
     shortfall?: string
   } | null
   pendingOrder: Record<string, any> | null
-  pendingNative?: {
-    centiiv_order_id?: string
-    tx_hash?: string
-    tx_type?: string
-    chain?: string
-  } | null
   centiivOrderId: string | null
   centiiv: Record<string, any> | null
   oneClickAddress: string | null
@@ -197,14 +180,10 @@ export type InspectorResponse = {
   history: Array<{
     id: string
     type: string
-    direction?: string
     amount: string
     currency: string
-    chain?: InspectorChain
-    chainLabel?: string
     status: string
     txHash: string
-    explorerUrl?: string
     createdAt: string
   }>
 }

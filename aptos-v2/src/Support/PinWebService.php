@@ -87,4 +87,32 @@ final class PinWebService
 
         return ['success' => true];
     }
+
+    /**
+     * Reset PIN after Firebase OTP + Prembly KYC (no current PIN required).
+     *
+     * @return array{success: bool, error?: string}
+     */
+    public function resetPin(string $phone, string $newPin): array
+    {
+        if (!preg_match('/^\d{6}$/', $newPin)) {
+            return ['success' => false, 'error' => 'PIN must be exactly 6 digits.'];
+        }
+
+        $userResult = $this->auth->getUser($phone);
+        $user = $userResult['user'] ?? null;
+        if (!$user) {
+            return ['success' => false, 'error' => 'Account not found.'];
+        }
+
+        $this->userModel->setPin($phone, $newPin);
+        $this->whatsapp->sendMessage(
+            $phone,
+            "✅ *Transaction PIN reset successfully!*\n\n" .
+            "Your old PIN no longer works. Use the new PIN to confirm send, sell, or swap.\n\n" .
+            'If you did not request this, contact support@usesendra.com immediately.'
+        );
+
+        return ['success' => true];
+    }
 }

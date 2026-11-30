@@ -67,6 +67,7 @@ final class StellarServiceClient
 
     /**
      * Operator G fee-sponsors a pre-authorized Soroban call (OZ passkey kit).
+     * $func / $auth are base64 XDR strings from smart-account-kit RelayerClient.
      *
      * @param list<string> $auth
      * @return array<string, mixed>

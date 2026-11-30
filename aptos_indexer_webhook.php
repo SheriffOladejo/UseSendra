@@ -25,7 +25,7 @@ $APTOS_GRAPHQL_ENDPOINT = $USE_NODIT_INDEXER
     : $aptosLabs->getGraphqlUrl();
 $publicBase = rtrim((string) ($_ENV['SENDRA_PUBLIC_BASE_URL'] ?? getenv('SENDRA_PUBLIC_BASE_URL') ?: 'https://usesendra.com'), '/');
 $WHATSAPP_WEBHOOK_URL = $publicBase . '/webhook.php?action=deposit';
-$LOG_FILE = '/var/www/sendra/app/var/log/aptos-indexer-webhook.log';
+$LOG_FILE = '/var/www/sendra/wallet/var/log/aptos-indexer-webhook.log';
 
 // Token metadata addresses
 $TOKEN_METADATA = [

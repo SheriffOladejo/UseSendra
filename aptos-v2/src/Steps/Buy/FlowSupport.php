@@ -51,4 +51,14 @@ final class FlowSupport
 
         return null;
     }
+
+    /**
+     * Same-turn continue when the user already named a network in the command.
+     *
+     * @param array<string, mixed> $state
+     */
+    public static function continueWithWallet(StepContext $ctx, array $state, string $chain): StepResult
+    {
+        return (new WalletStep())->handle($ctx->withState($state)->withMessage($chain));
+    }
 }

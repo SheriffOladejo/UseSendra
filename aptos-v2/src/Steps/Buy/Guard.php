@@ -8,6 +8,8 @@ use App\Services\SendraBuyRampService;
 use App\Services\WhatsAppService;
 use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
+use AptosV2\Persistence\PendingTransactionRepository;
+use AptosV2\Support\CustodialMigration;
 
 /**
  * Shared buy entry guards.
@@ -16,6 +18,13 @@ final class Guard
 {
     public static function entryBlock(StepContext $ctx, WhatsAppService $whatsapp): ?StepResult
     {
+        $hold = \App\Services\SendraTxMonitorService::blockMessage($ctx->db(), $ctx->from);
+        if ($hold !== null) {
+            $whatsapp->sendMessage($ctx->from, $hold);
+
+            return StepResult::complete(['action' => 'activity_hold']);
+        }
+
         if (\AptosV2\Support\AptosAddress::activeFromUser($ctx->user) === null
             && \AptosV2\Support\AptosAddress::fromUser($ctx->user) === null
             && \AptosV2\Support\AptosAddress::passkeyFromUser($ctx->user) === null
@@ -33,6 +42,12 @@ final class Guard
 
             return StepResult::complete(['action' => 'buy_pending_exists']);
         }
+
+        $pendingRepo = new PendingTransactionRepository($ctx->db());
+        if (CustodialMigration::interceptIfNeeded($whatsapp, new \App\Models\User($ctx->db()), $pendingRepo, $ctx->from, $ctx->user)) {
+            return StepResult::complete(['action' => 'migration_required']);
+        }
+
 
         $buySvc = new SendraBuyRampService();
         $centiivOk = $buySvc->isCentiivConfigured();

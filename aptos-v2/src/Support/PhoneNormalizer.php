@@ -31,6 +31,12 @@ final class PhoneNormalizer
         if (str_starts_with($norm, '233')) {
             return 'GHS';
         }
+        if (str_starts_with($norm, '255')) {
+            return 'TZS';
+        }
+        if (str_starts_with($norm, '20')) {
+            return 'EGP';
+        }
         // BoundlessPay-supported XOF MoMo countries only (BJ/TG/CI/SN/ML).
         if (XofCorridorCatalog::isSupportedDial($norm)) {
             return 'XOF';

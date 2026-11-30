@@ -333,9 +333,24 @@ final class SendraDayaWebhookService
             'daya_completed_notified' => true,
             'daya_paid_ngn' => $receivedNgn,
         ]);
+        $pending = $repo->findById((string) $pending['id']) ?? $pending;
+        $meta = $repo->decodeMeta($pending);
 
         if ($usePool) {
-            $requested = (float) ($meta['target_receive_ngn'] ?? $meta['sendra_requested_ngn'] ?? 0);
+            $rail = strtolower(trim((string) ($meta['payout_rail'] ?? ($meta['sell_ctx']['payout_rail'] ?? ''))));
+            if (in_array($rail, ['kora', 'korapay'], true)) {
+                $this->completeKoraMomoFromPool($whatsapp, $phone, $pending, $meta, $receivedNgn, $ref, $repo);
+
+                return;
+            }
+
+            $requested = (float) ($meta['sendra_requested_ngn'] ?? 0);
+            if ($requested <= 0) {
+                $requested = (float) ($meta['kora_ngn_amount'] ?? $meta['boundlesspay_ngn_amount'] ?? 0);
+            }
+            if ($requested <= 0) {
+                $requested = (float) ($meta['target_receive_ngn'] ?? 0);
+            }
             SendraIntermediaryDisburse::payUserFromPool($this->db, $whatsapp, [
                 'user_phone' => $phone,
                 'order_label' => $ref !== '' ? $ref : (string) $pending['id'],
@@ -364,14 +379,156 @@ final class SendraDayaWebhookService
      */
     private function isIntermediarySell(array $meta): bool
     {
+        $rail = strtolower(trim((string) ($meta['payout_rail'] ?? ($meta['sell_ctx']['payout_rail'] ?? ''))));
+        $isCorridor = in_array($rail, ['kora', 'korapay', 'boundlesspay'], true);
         $flag = $meta['sendra_intermediary_payout'] ?? null;
-        $requested = (float) ($meta['target_receive_ngn'] ?? $meta['sendra_requested_ngn'] ?? 0);
+        // Prefer explicit NGN request — target_receive_ngn is often 0 or dest-fiat on MoMo rails.
+        $requested = (float) ($meta['sendra_requested_ngn'] ?? 0);
+        if ($requested <= 0) {
+            $requested = (float) ($meta['kora_ngn_amount'] ?? $meta['boundlesspay_ngn_amount'] ?? 0);
+        }
+        $target = (float) ($meta['target_receive_ngn'] ?? 0);
+        if ($requested <= 0 && !$isCorridor && $target > 0) {
+            $requested = $target;
+        }
+        $forcePool = $isCorridor
+            || $flag === '1'
+            || $flag === 1
+            || $flag === true
+            || $flag === 'true';
 
         return SendraCentiivRampService::isIntermediaryNgnPayoutEnabled()
-            && $requested > 0
             && $flag !== '0'
             && $flag !== 0
-            && $flag !== false;
+            && $flag !== false
+            && ($forcePool || $requested > 0);
+    }
+
+    /**
+     * Daya credited Sendra NGN pool → fund Kora → GHS/KES/… MoMo (not a fake NGN bank receipt).
+     *
+     * @param array<string, mixed> $pending
+     * @param array<string, mixed> $meta
+     */
+    private function completeKoraMomoFromPool(
+        WhatsAppService $wa,
+        string $phone,
+        array $pending,
+        array $meta,
+        float $receivedNgn,
+        string $orderLabel,
+        PendingTransactionRepository $repo
+    ): void {
+        $pendingId = (string) ($pending['id'] ?? '');
+        if (!empty($meta['kora_disburse_reference']) || !empty($meta['kora_disburse_started'])) {
+            return;
+        }
+        if ($pendingId !== '') {
+            $repo->mergeMeta($pendingId, [
+                'kora_disburse_started' => true,
+                'kora_disburse_started_at' => gmdate('c'),
+            ]);
+        }
+
+        if ($phone !== '') {
+            $wa->sendMessage(
+                $phone,
+                "✅ *Naira settlement received*\n\n"
+                . "Funding your MoMo payout now…"
+            );
+        }
+
+        $result = SendraKoraRampService::completePoolToMomoPayout(
+            $meta,
+            $receivedNgn > 0 ? $receivedNgn : 0.0,
+            $orderLabel !== '' ? $orderLabel : $pendingId
+        );
+        if (empty($result['success'])) {
+            $err = (string) ($result['error'] ?? 'Kora payout failed');
+            error_log('Sendra Daya Kora MoMo failed pending=' . $pendingId . ' err=' . $err);
+            if ($pendingId !== '') {
+                $repo->mergeMeta($pendingId, [
+                    'kora_disburse_error' => $err,
+                    'kora_disburse_failed_at' => gmdate('c'),
+                    'kora_disburse_started' => false,
+                    'kora_funding_tracking_id' => (string) ($result['funding_tracking_id'] ?? ''),
+                ]);
+            }
+            if ($phone !== '') {
+                $wa->sendMessage(
+                    $phone,
+                    "❌ MoMo payout could not be completed after settlement.\n\n"
+                    . "{$err}\n\nSupport: support@usesendra.com (ref `{$orderLabel}`)"
+                );
+            }
+
+            return;
+        }
+
+        $ref = (string) ($result['transfer_reference'] ?? '');
+        $destAmt = (float) ($result['dest_amount'] ?? 0);
+        $destCcy = strtoupper((string) ($meta['kora_dest_currency'] ?? $meta['fiat'] ?? 'GHS'));
+        if ($pendingId !== '') {
+            $repo->mergeMeta($pendingId, [
+                'kora_funding_tracking_id' => (string) ($result['funding_tracking_id'] ?? ''),
+                'kora_funding_amount_ngn' => (float) ($result['funding_amount_ngn'] ?? 0),
+                'kora_disburse_reference' => $ref,
+                'kora_disburse_dest_amount' => $destAmt,
+                'kora_disburse_status' => 'submitted',
+                'kora_disburse_completed_at' => gmdate('c'),
+                'status_hint' => 'kora_submitted',
+            ]);
+        }
+
+        if ($phone !== '') {
+            $amtLabel = $destAmt > 0
+                ? (number_format($destAmt, 2, '.', ',') . ' ' . $destCcy)
+                : $destCcy;
+            $wa->sendMessage(
+                $phone,
+                "✅ *MoMo payout submitted*\n\n"
+                . "Amount: *{$amtLabel}*\n"
+                . ($ref !== '' ? "Ref: `{$ref}`\n" : '')
+            );
+            $this->sendKoraMomoReceipt($wa, $phone, $result, $meta, $pending, $pendingId, $repo);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $koraResult
+     * @param array<string, mixed> $meta
+     * @param array<string, mixed> $pending
+     */
+    private function sendKoraMomoReceipt(
+        WhatsAppService $wa,
+        string $phone,
+        array $koraResult,
+        array $meta,
+        array $pending,
+        string $pendingId,
+        PendingTransactionRepository $repo
+    ): void {
+        if ($phone === '' || !empty($meta['kora_receipt_sent'])) {
+            return;
+        }
+        try {
+            $model = SendraCentiivPayoutReceiptFactory::buildFromKoraDisburse($koraResult, $meta, $pending);
+            $path = SendraPayoutReceiptImageService::renderToTempFile($model);
+            if ($path === null || !is_readable($path)) {
+                return;
+            }
+            $imgRes = $wa->sendImage($phone, $path, '✅ Sendra — MoMo payout receipt');
+            @unlink($path);
+            if (is_array($imgRes) && !empty($imgRes['success']) && $pendingId !== '') {
+                $repo->mergeMeta($pendingId, [
+                    'kora_receipt_sent' => true,
+                    'sell_receipt_sent' => true,
+                    'kora_receipt_sent_at' => gmdate('c'),
+                ]);
+            }
+        } catch (\Throwable $e) {
+            error_log('Sendra Daya Kora receipt: ' . $e->getMessage());
+        }
     }
 
     /**

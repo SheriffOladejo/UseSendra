@@ -159,32 +159,8 @@ final class SendraTxMonitorService
      */
     public static function blockMessage(PDO $db, string $phone): ?string
     {
-        $phone = trim($phone);
-        if ($phone === '') {
-            return null;
-        }
-
-        try {
-            $stmt = $db->prepare(
-                'SELECT ends_at FROM sendra_activity_holds
-                 WHERE user_phone = :phone AND ends_at > NOW()
-                 ORDER BY ends_at DESC
-                 LIMIT 1'
-            );
-            $stmt->execute(['phone' => $phone]);
-            $endsAt = $stmt->fetchColumn();
-        } catch (\Throwable $e) {
-            return null;
-        }
-
-        if (!is_string($endsAt) || $endsAt === '') {
-            return null;
-        }
-
-        $until = (new \DateTimeImmutable($endsAt))->format('g:i A, j M Y');
-
-        return "⏸️ Transfers are paused until *{$until}* so we can review recent activity.\n\n"
-            . 'You can continue automatically after that. You don\'t need to do anything.';
+        // Includes PIN-lockout copy when reason_code = pin_lockout.
+        return PinSecurityService::blockMessage($db, $phone);
     }
 
     /**
@@ -257,7 +233,6 @@ final class SendraTxMonitorService
             'destination_address' => $direction === 'in' ? $own : $other,
             'tx_hash' => (string) ($row['tx_hash'] ?? ''),
             'explorer_url' => (string) ($row['explorer_url'] ?? ''),
-            'chain' => (string) ($row['chain'] ?? ''),
             'tx_type' => 'onchain',
         ]);
 
@@ -1017,7 +992,7 @@ final class SendraTxMonitorService
     private function historyCandidates(): array
     {
         $sql = "
-            SELECT id, user_phone, direction, amount, currency, chain, status,
+            SELECT id, user_phone, direction, amount, currency, status,
                    aptos_address, counterparty, tx_hash, explorer_url, created_at
             FROM transaction_history
             WHERE created_at >= DATE_SUB(NOW(), INTERVAL 14 DAY)
@@ -1045,12 +1020,7 @@ final class SendraTxMonitorService
             $crypto = max($crypto, $amount);
         }
         $rate = ($crypto > 0 && $ngn > 0) ? round($ngn / $crypto, 4) : null;
-        $network = $this->network(
-            (string) ($chain['tx_type'] ?? ''),
-            $meta,
-            (string) ($chain['explorer_url'] ?? ''),
-            (string) ($chain['chain'] ?? '')
-        );
+        $network = $this->network((string) ($chain['tx_type'] ?? ''), $meta, (string) ($chain['explorer_url'] ?? ''));
 
         $offramp = null;
         $onramp = null;
@@ -1141,12 +1111,8 @@ final class SendraTxMonitorService
     /**
      * @param array<string, mixed> $meta
      */
-    private function network(string $txType, array $meta, string $explorer, string $historyChain = ''): string
+    private function network(string $txType, array $meta, string $explorer): string
     {
-        $stored = strtolower(trim($historyChain));
-        if ($stored !== '') {
-            return $stored;
-        }
         $chain = strtolower(trim((string) ($meta['chain'] ?? '')));
         if ($chain !== '') {
             return $chain;

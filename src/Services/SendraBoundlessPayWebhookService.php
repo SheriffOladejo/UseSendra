@@ -8,11 +8,11 @@ use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Support\WhatsAppBotResolver;
 
 /**
- * BoundlessPay webhooks → VA funding settle → XOF MoMo + WhatsApp receipts.
+ * BoundlessPay webhooks → transfer lifecycle + (legacy) VA checkout funding.
  *
- * Role split:
- * - BoundlessPay owns NGN VA/checkout funding, XOF MoMo payouts, and WhatsApp receipts.
- * - Centiiv must not send XOF/MoMo receipts when this rail is active (Centiiv XOF is not ready).
+ * Preferred funding for all BoundlessPay rails: Centiiv NGN VA → Centiiv pool →
+ * BoundlessPay NGN wallet (see SendraCentiivWebhookService), then MoMo transfer.
+ * BoundlessPay webhooks still own transfer.completed receipts.
  */
 final class SendraBoundlessPayWebhookService
 {
@@ -41,7 +41,22 @@ final class SendraBoundlessPayWebhookService
         }
 
         $funding = strtolower(trim((string) ($meta['funding_rail'] ?? $sellCtx['funding_rail'] ?? '')));
-        if ($funding === 'boundlesspay_va' || $funding === 'boundlesspay') {
+        if (in_array($funding, ['boundlesspay_va', 'boundlesspay', 'boundlesspay_wallet', 'centiiv_va'], true)) {
+            // centiiv_va alone is ambiguous (Kora also uses it) — require BP rail/fiat below if only that.
+            if ($funding !== 'centiiv_va') {
+                return true;
+            }
+        }
+        $kind = strtolower(trim((string) ($meta['kind'] ?? $meta['sendra_ramp_kind'] ?? $sellCtx['kind'] ?? '')));
+        if (in_array($kind, [
+            'boundlesspay_centiiv_va_funding',
+            'boundlesspay_funding',
+            'boundlesspay_xof_va_funding',
+            'arc_centiiv_offramp',
+            'stellar_centiiv_offramp',
+        ], true) && ($rail === 'boundlesspay' || $rail === 'boundless'
+            || strtoupper((string) ($meta['fiat'] ?? $sellCtx['fiat'] ?? '')) === 'XOF')
+        ) {
             return true;
         }
 

@@ -10,7 +10,8 @@ use App\Models\User;
  * Orchestrates Prembly KYC checks, user tier updates, and WhatsApp notifications.
  *
  * Tier 1: NIN + full name + phone match
- * Tier 2: BVN + liveness + match Tier 1 name + phone match
+ *         (fallback: phone mismatch → live selfie + liveness + NIN face match)
+ * Tier 2: BVN + match Tier 1 name; liveness only if not already done at Tier 1
  * Tier 3: Proof of address
  */
 final class SendraKycVerificationService
@@ -47,7 +48,7 @@ final class SendraKycVerificationService
 
     /**
      * @param array{tmp_name: string, name: string, size: int, type: string}|null $proofFile
-     * @return array{ok: bool, error?: string, tier?: int}
+     * @return array{ok: bool, error?: string, tier?: int, requires_face?: bool}
      */
     public function completeTier1(
         User $userModel,
@@ -56,7 +57,9 @@ final class SendraKycVerificationService
         string $nin,
         string $fullName,
         string $sourceOfWealth = '',
-        ?array $proofFile = null
+        ?array $proofFile = null,
+        string $imageBase64 = '',
+        bool $forceFaceFallback = false
     ): array {
         $sourceOfWealth = strtolower(trim($sourceOfWealth));
         $sources = self::sourceOfWealthOptions();
@@ -89,8 +92,34 @@ final class SendraKycVerificationService
         }
 
         $recordPhone = (string) ($parsed['phone'] ?? '');
-        if ($recordPhone === '' || !$this->phones->matches($phone, $recordPhone)) {
-            return ['ok' => false, 'error' => $this->phones->mismatchMessage()];
+        $phoneMatched = $recordPhone !== '' && $this->phones->matches($phone, $recordPhone);
+        $image = $this->normalizeImage($imageBase64);
+        $usedFaceFallback = false;
+        $needsFace = !$phoneMatched || $forceFaceFallback;
+
+        if ($needsFace) {
+            if ($image === '') {
+                return [
+                    'ok' => false,
+                    'requires_face' => true,
+                    'error' => $forceFaceFallback && $phoneMatched
+                        ? 'Take a live selfie so we can confirm your face matches your NIN photo.'
+                        : $this->phones->faceFallbackMessage('NIN'),
+                ];
+            }
+
+            $faceCheck = $this->assertLiveNinFaceMatch((string) ($parsed['nin_digits'] ?? ''), $image);
+            if (!$faceCheck['ok']) {
+                return ['ok' => false, 'requires_face' => true, 'error' => $faceCheck['error'] ?? 'Face verification failed.'];
+            }
+            $usedFaceFallback = true;
+            error_log(sprintf(
+                'KYC Tier 1 face fallback phone=%s nin_last4=%s record_phone=%s force=%s',
+                $phone,
+                $this->last4((string) ($parsed['nin_digits'] ?? '')) ?? '',
+                $recordPhone,
+                $forceFaceFallback ? '1' : '0'
+            ));
         }
 
         $ninDigits = (string) ($parsed['nin_digits'] ?? '');
@@ -99,15 +128,20 @@ final class SendraKycVerificationService
             return ['ok' => false, 'error' => 'Could not save your proof. Try again.'];
         }
 
+        $existing = $userModel->findByPhone($phone);
+        $currentTier = is_array($existing) ? $this->kyc->getUserTier($existing) : SendraKycService::TIER_FREE;
+        $newTier = max($currentTier, SendraKycService::TIER_BVN);
+        $upgraded = $newTier > $currentTier;
+
         $this->ensureSourceOfWealthColumns($userModel);
         $update = $this->filterExistingColumns($userModel, array_merge([
             'kyc_verified' => 1,
-            'kyc_tier' => SendraKycService::TIER_BVN,
+            'kyc_tier' => $newTier,
             'kyc_full_name' => $fullName,
             'kyc_verified_at' => date('Y-m-d H:i:s'),
             'kyc_source_of_wealth' => $sourceOfWealth,
             'kyc_sow_proof_file' => $storedProof,
-        ], $this->verifiedIdentity('nin', $ninDigits, $apiName, $recordPhone)));
+        ], $usedFaceFallback ? ['liveness_verified' => 1] : [], $this->verifiedIdentity('nin', $ninDigits, $apiName, $recordPhone)));
 
         if (!$userModel->update($phone, $update)) {
             @unlink(dirname(__DIR__, 2) . '/var/kyc-sow/' . $storedProof);
@@ -116,10 +150,68 @@ final class SendraKycVerificationService
             return ['ok' => false, 'error' => 'Could not save verification. Try again or contact support@usesendra.com.'];
         }
 
+        if ($upgraded) {
+            $this->notifyTierApproved($whatsapp, $phone, SendraKycService::TIER_BVN);
+            $this->finishKycChatFlow($userModel, $whatsapp, $phone);
+        } elseif ($usedFaceFallback) {
+            $whatsapp->sendMessage(
+                $phone,
+                "✅ Face matched your NIN photo. Your verification level is unchanged (*{$this->kyc->tierLabel($currentTier)}*)."
+            );
+        }
+
+        return ['ok' => true, 'tier' => $newTier];
+    }
+
+    /**
+     * After PIN-reset Prembly KYC (NIN + name/phone match), grant Tier 1 if the user is below it.
+     * Does not require source-of-wealth proof. Never downgrades Tier 2+.
+     *
+     * @return array{ok: bool, upgraded: bool, tier: int, error?: string}
+     */
+    public function promoteTier1FromPinReset(
+        User $userModel,
+        WhatsAppService $whatsapp,
+        string $phone,
+        string $fullName,
+        string $ninDigits,
+        string $apiName = '',
+        string $recordPhone = '',
+    ): array {
+        $user = $userModel->findByPhone($phone);
+        if (!is_array($user)) {
+            return ['ok' => false, 'upgraded' => false, 'tier' => 0, 'error' => 'Account not found.'];
+        }
+
+        $current = $this->kyc->getUserTier($user);
+        if ($current >= SendraKycService::TIER_BVN) {
+            return ['ok' => true, 'upgraded' => false, 'tier' => $current];
+        }
+
+        $fullName = trim($fullName);
+        $apiName = trim($apiName) !== '' ? trim($apiName) : $fullName;
+        $ninDigits = preg_replace('/\D+/', '', $ninDigits) ?? '';
+        if ($fullName === '' || strlen($ninDigits) !== 11) {
+            return ['ok' => false, 'upgraded' => false, 'tier' => $current, 'error' => 'Missing verified NIN details for Tier 1.'];
+        }
+
+        $update = $this->filterExistingColumns($userModel, array_merge([
+            'kyc_verified' => 1,
+            'kyc_tier' => SendraKycService::TIER_BVN,
+            'kyc_full_name' => $fullName,
+            'kyc_verified_at' => date('Y-m-d H:i:s'),
+        ], $this->verifiedIdentity('nin', $ninDigits, $apiName, $recordPhone)));
+
+        if (!$userModel->update($phone, $update)) {
+            error_log('KYC Tier 1 from PIN reset: user update failed for ' . $phone);
+
+            return ['ok' => false, 'upgraded' => false, 'tier' => $current, 'error' => 'Could not save Tier 1 verification.'];
+        }
+
         $this->notifyTierApproved($whatsapp, $phone, SendraKycService::TIER_BVN);
         $this->finishKycChatFlow($userModel, $whatsapp, $phone);
 
-        return ['ok' => true, 'tier' => SendraKycService::TIER_BVN];
+        return ['ok' => true, 'upgraded' => true, 'tier' => SendraKycService::TIER_BVN];
     }
 
     /**
@@ -173,14 +265,17 @@ final class SendraKycVerificationService
             return ['ok' => false, 'error' => 'Verification is temporarily unavailable. Try again later.'];
         }
 
-        $image = $this->normalizeImage($imageBase64);
-        if ($image === '') {
-            return ['ok' => false, 'error' => 'Live photo capture failed. Allow camera access and try again.'];
-        }
+        $alreadyLive = !empty($user['liveness_verified']);
+        if (!$alreadyLive) {
+            $image = $this->normalizeImage($imageBase64);
+            if ($image === '') {
+                return ['ok' => false, 'error' => 'Live photo capture failed. Allow camera access and try again.'];
+            }
 
-        $liveness = $this->prembly->verifyFaceLiveness($image);
-        if (!$this->premblyOk($liveness) || !$this->livenessPassed($liveness['data'])) {
-            return ['ok' => false, 'error' => 'Liveness check failed. Face the camera in good light and try again.'];
+            $liveness = $this->prembly->verifyFaceLiveness($image);
+            if (!$this->premblyOk($liveness) || !$this->livenessPassed($liveness['data'])) {
+                return ['ok' => false, 'error' => 'Liveness check failed. Face the camera in good light and try again.'];
+            }
         }
 
         $parsed = $this->fetchBvnRecord($bvn);
@@ -193,11 +288,8 @@ final class SendraKycVerificationService
             return ['ok' => false, 'error' => 'BVN name does not match the name verified at Tier 1. Contact support@usesendra.com if this is unexpected.'];
         }
 
+        // Phone was already verified (or face-waived) at Tier 1 — do not re-check BVN phone.
         $recordPhone = (string) ($parsed['phone'] ?? '');
-        if ($recordPhone === '' || !$this->phones->matches($phone, $recordPhone)) {
-            return ['ok' => false, 'error' => $this->phones->mismatchMessage()];
-        }
-
         $bvnDigits = (string) ($parsed['bvn_digits'] ?? '');
 
         $userModel->update($phone, $this->filterExistingColumns($userModel, array_merge([
@@ -240,9 +332,12 @@ final class SendraKycVerificationService
             return ['ok' => false, 'error' => 'Live photo capture failed. Allow camera access and try again.'];
         }
 
-        $liveness = $this->prembly->verifyFaceLiveness($image);
-        if (!$this->premblyOk($liveness) || !$this->livenessPassed($liveness['data'])) {
-            return ['ok' => false, 'error' => 'Liveness check failed. Face the camera in good light and try again.'];
+        // Skip Prembly liveness if already completed at Tier 1 face fallback; still need selfie for NIN face match.
+        if (empty($user['liveness_verified'])) {
+            $liveness = $this->prembly->verifyFaceLiveness($image);
+            if (!$this->premblyOk($liveness) || !$this->livenessPassed($liveness['data'])) {
+                return ['ok' => false, 'error' => 'Liveness check failed. Face the camera in good light and try again.'];
+            }
         }
 
         $ninFace = $this->prembly->verifyNinWithFace($digits, $image);
@@ -257,9 +352,7 @@ final class SendraKycVerificationService
 
         $ninData = is_array($ninFace['data']['nin_data'] ?? null) ? $ninFace['data']['nin_data'] : [];
         $recordPhone = (string) ($ninData['telephoneno'] ?? $ninData['phone'] ?? '');
-        if ($recordPhone === '' || !$this->phones->matches($phone, $recordPhone)) {
-            return ['ok' => false, 'error' => $this->phones->mismatchMessage()];
-        }
+        // Phone was already verified (or face-waived) at Tier 1 — do not re-check NIN phone.
 
         $tier1Name = trim((string) ($user['kyc_full_name'] ?? ''));
         if ($tier1Name !== '') {
@@ -670,6 +763,42 @@ final class SendraKycVerificationService
         }
 
         return false;
+    }
+
+    /**
+     * Live selfie + Prembly liveness + NIN face match (phone-mismatch fallback).
+     *
+     * @return array{ok: bool, error?: string}
+     */
+    private function assertLiveNinFaceMatch(string $ninDigits, string $image): array
+    {
+        $digits = preg_replace('/\D+/', '', $ninDigits) ?? '';
+        if (strlen($digits) !== 11) {
+            return ['ok' => false, 'error' => 'NIN must be 11 digits.'];
+        }
+        if ($image === '') {
+            return ['ok' => false, 'error' => 'Live photo capture failed. Allow camera access and try again.'];
+        }
+        if (!$this->prembly->isConfigured()) {
+            return ['ok' => false, 'error' => 'Verification is temporarily unavailable. Try again later.'];
+        }
+
+        $liveness = $this->prembly->verifyFaceLiveness($image);
+        if (!$this->premblyOk($liveness) || !$this->livenessPassed($liveness['data'])) {
+            return ['ok' => false, 'error' => 'Liveness check failed. Face the camera in good light and try again.'];
+        }
+
+        $ninFace = $this->prembly->verifyNinWithFace($digits, $image);
+        if (!$this->premblyOk($ninFace)) {
+            return ['ok' => false, 'error' => $ninFace['error'] ?? 'NIN and face could not be verified. Try again.'];
+        }
+
+        $faceData = is_array($ninFace['data']['face_data'] ?? null) ? $ninFace['data']['face_data'] : [];
+        if (empty($faceData['status'])) {
+            return ['ok' => false, 'error' => 'Your face did not match the NIN photo. Try again with a clear, front-facing photo.'];
+        }
+
+        return ['ok' => true];
     }
 
     private function normalizeImage(string $raw): string
