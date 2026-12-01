@@ -84,12 +84,38 @@ var/**/*.json
 *.sql.age
 rclone.conf
 **/rclone.conf
-!.env.example
-!**/.env.example
 config/firebase-service-account.json
 **/firebase-service-account.json
 **/service-account*.json
-aptos-passkey-spike/var/
-stellar-passkey-spike/var/
-unified-passkey-web/node_modules/
-**/passkey-web/dist/
+
+# Env examples (do not publish)
+.env.example
+**/.env.example
+
+# Passkey web / spikes / unified passkey
+*-passkey-web/
+**/passkey-web/
+aptos-passkey-web/
+arc-passkey-web/
+stellar-passkey-web/
+unified-passkey-web/
+*passkey-spike/
+**/passkey-spike/
+aptos-passkey-spike/
+stellar-passkey-spike/
+passkey-unify-spike.php
+unified-passkey-setup.php
+
+# SQL migrations & local backups
+/migrations/
+migrations/
+/backups/
+backups/
+
+# Logistics-related (wallet tree)
+logistics/
+logistics-admin-api/
+**/logistics-admin-api/
+*logistic*
+**/sendra-logistics*
+src/scripts/cron_logistics*
