@@ -383,8 +383,6 @@ $pageConfig = [
         <div id="details" style="display:none;margin:12px 0;padding:12px;border:1px solid var(--border);border-radius:12px;background:#fafafa;font-size:.92rem;color:#344054;line-height:1.45;"></div>
         <div class="status" id="status"></div>
         <div class="err" id="err"></div>
-        <button class="btn" id="sign-btn" type="button">Authenticate</button>
-        <a class="btn wa" id="wa-btn" href="<?= h($waUrl) ?>">Back to WhatsApp</a>
     <?php endif; ?>
 </div>
 <?php if ($valid && $okUser && $okPending): ?>
@@ -395,10 +393,8 @@ import '/stellar-passkey/confirm.js?v=<?= (int) $confirmJsVer ?>';
 const page = <?= json_encode($pageConfig, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
 const hint = document.getElementById('hint');
 const details = document.getElementById('details');
-const btn = document.getElementById('sign-btn');
 const statusEl = document.getElementById('status');
 const errEl = document.getElementById('err');
-const waBtn = document.getElementById('wa-btn');
 let ctx = null;
 let busy = false;
 
@@ -407,11 +403,6 @@ function setErr(m) { errEl.style.display = m ? 'block' : 'none'; errEl.textConte
 function goWhatsApp(url) {
   const dest = url || page.whatsappUrl;
   if (dest) window.location.replace(dest);
-}
-function showFallback(msg) {
-  if (hint) hint.textContent = msg || 'Tap Authenticate to continue.';
-  btn.classList.add('show');
-  btn.disabled = false;
 }
 function shortAddr(a) {
   a = String(a || '');
@@ -454,7 +445,6 @@ async function authenticate() {
   if (busy) return;
   busy = true;
   setErr('');
-  btn.disabled = true;
   try {
     if (!ctx) ctx = await loadContext();
     if (ctx.already_done) {
@@ -479,15 +469,11 @@ async function authenticate() {
     console.error(e);
     busy = false;
     setStatus('');
-    const msg = e?.message || String(e);
-    const needsGesture = /notallowed|user verification|gesture|activation|abort|denied/i.test(msg);
-    setErr(needsGesture ? '' : msg);
-    showFallback(needsGesture ? 'Tap Authenticate to continue.' : 'Something went wrong. Try again.');
-    waBtn.classList.add('show');
+    if (hint) hint.textContent = 'Authentication failed.';
+    setErr(e?.message || String(e) || 'Could not authenticate with passkey.');
   }
 }
 
-btn?.addEventListener('click', () => authenticate());
 authenticate();
 </script>
 <?php endif; ?>

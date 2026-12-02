@@ -304,9 +304,7 @@ function extractPaymentProof(array $query): ?array
 function dbConnect(string $root): PDO
 {
     $bots = require $root . '/config/Bots.php';
-    $aptosPhoneId = $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID']
-        ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID')
-        ?: '851265871413834';
+    $aptosPhoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
     $dbConfig = $bots[$aptosPhoneId]['db_config'] ?? null;
     if ($dbConfig === null) {
         jsonOut(['error' => 'DB not configured'], 500);
@@ -476,9 +474,7 @@ if ($method === 'POST' && preg_match('#^/(?:agents/)?api/demo/article/checkout/?
             'pay_to' => $payToNorm,
             'resource' => $resource,
             'purpose' => 'x402 unlock: From Web2 to Web3',
-            'origin_whatsapp_phone_id' => $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID']
-                ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID')
-                ?: '851265871413834',
+            'origin_whatsapp_phone_id' => sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID'),
             'summary' => "x402: unlock article for {$price} {$asset}",
         ], JSON_UNESCAPED_UNICODE),
         'expires_at' => $expiresAtSql,
@@ -487,9 +483,7 @@ if ($method === 'POST' && preg_match('#^/(?:agents/)?api/demo/article/checkout/?
     $confirmUrl = StellarPasskeyUrls::buildConfirmUrl($pendingId, $phone, $expiresAtUnix);
 
     $accessToken = (string) ($_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '');
-    $phoneId = (string) ($_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID']
-        ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID')
-        ?: '851265871413834');
+    $phoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
     $whatsapp = new WhatsAppService($accessToken, $phoneId);
 
     $shortPay = substr($payToNorm, 0, 8) . '…' . substr($payToNorm, -4);

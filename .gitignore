@@ -1,31 +1,40 @@
-# User uploads
+# User uploads (driver/item photos, QR codes, etc.)
 /uploads/
 
-# Environment and secrets — never commit real or example env files
+# Environment and secrets (including examples — do not publish)
 .env
 .env.*
 *.env
-**/.env
-**/.env.*
-**/.env.operator
+**/.env.example
 aptos-service/.env
-stellar-service/.env
-arc-service/.env
-freelancer-bid-bot/
-hyperliquid-smart-money-trader/
 
-# Local database dumps and rotation artifacts
+# Local database dumps and rotation artifacts (sensitive)
 backups/
 *_backup.sql
 *.sql.gz
 wallet_rotation_audit_*.json
+migrations/
 
-# Dependencies and frontend build output
+# Passkey web / spikes / unified passkey
+*-passkey-web/
+**/passkey-web/
+*passkey-spike/
+**/passkey-spike/
+unified-passkey-web/
+passkey-unify-spike.php
+unified-passkey-setup.php
+
+# Logistics-related under wallet
+logistics-admin-api/
+*logistic*
+**/sendra-logistics*
+src/scripts/cron_logistics*
+
+# Node / frontend build
 node_modules/
 **/node_modules/
 admin/dist/
-aptos-admin/dist/
-aptos-service/dist/
+hyperliquid-smart-money-trader/dashboard/dist/
 
 # Python
 .venv/
@@ -34,88 +43,40 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+hyperliquid-smart-money-trader/bot/results.json
 
 # Runtime caches and local bot state
 var/centiiv_banks_cache.json
 var/sendra_offramp_learned.json
-var/ramp_health.json
 var/receipts/*
 !var/receipts/.gitkeep
-var/log/*
-!var/log/.gitkeep
+var/kyc-sow/*
+!var/kyc-sow/.gitkeep
+var/pin-reset-faces/**
+!var/pin-reset-faces/.gitkeep
+hyperliquid-smart-money-trader/smart_money.json
 
 # Logs
 *.log
 logs/
+aptos-indexer-webhook.log
 
-# Sensitive / private docs (keep policy templates only)
-docs/sendra-kyc-two-users.pdf
-docs/sendra-kyc-package-*.zip
+# Runtime health cache (from cron_ramp_health.php)
+var/ramp_health.json
 
-# OS / IDE
+# OS
 .DS_Store
 Thumbs.db
+
+# IDE / editor
 .idea/
 *.swp
 *.swo
 *~
 
-# PHP tooling
+# PHP tooling (if added later)
 .phpunit.result.cache
 .php-cs-fixer.cache
 coverage/
 clover.xml
-
-# Runtime / PII caches — never publish
-var/sendra_intermediary_disburse/
-var/sendra_centiiv_pending_orders/
-var/sendra_buy_opening/
-var/exports/
-var/**/*.lock
-var/**/*.json
-!var/**/.gitkeep
-
-# PHP dependencies (install via composer)
-/vendor/
-**/vendor/
-
-# Backup / vault tooling artifacts
-*.age
-*.sql.age
-rclone.conf
-**/rclone.conf
 config/firebase-service-account.json
-**/firebase-service-account.json
-**/service-account*.json
-
-# Env examples (do not publish)
-.env.example
-**/.env.example
-
-# Passkey web / spikes / unified passkey
-*-passkey-web/
-**/passkey-web/
-aptos-passkey-web/
-arc-passkey-web/
-stellar-passkey-web/
-unified-passkey-web/
-*passkey-spike/
-**/passkey-spike/
-aptos-passkey-spike/
-stellar-passkey-spike/
-passkey-unify-spike.php
-unified-passkey-setup.php
-
-# SQL migrations & local backups
-/migrations/
-migrations/
-/backups/
-backups/
-
-# Logistics-related (wallet tree)
-logistics/
-logistics-admin-api/
-**/logistics-admin-api/
-*logistic*
-**/sendra-logistics*
-src/scripts/cron_logistics*

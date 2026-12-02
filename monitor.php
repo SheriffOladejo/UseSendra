@@ -10,8 +10,8 @@ use App\Services\WhatsAppService;
 
 $ACCESS_TOKEN = $_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '';
 
-$SENDRA_APTOS_PHONE_ID = $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834';
-$SENDRA_LOGISTICS_PHONE_ID = $_ENV['WHATSAPP_LOGISTICS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID') ?: '1097784993409171';
+$SENDRA_APTOS_PHONE_ID = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
+$SENDRA_LOGISTICS_PHONE_ID = sendra_env_required('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID');
 
 $input = json_decode(file_get_contents('php://input'), true);
 $incomingPhoneNumberId = $input['entry'][0]['changes'][0]['value']['metadata']['phone_number_id'] ?? $SENDRA_APTOS_PHONE_ID;
@@ -20,11 +20,12 @@ $bots = require __DIR__ . '/config/Bots.php';
 $db = Database::getInstance($bots[$SENDRA_APTOS_PHONE_ID]['db_config'], false)->getConnection();
 $whatsappService = new WhatsAppService($ACCESS_TOKEN, $incomingPhoneNumberId);
 
-//$PHONE_NUMBER_ID2 = "942651465596731";
-$ADMIN_PHONE     = "2348164727987";   // your WhatsApp number
-$ADMIN_EMAIL     = "sherifffoladejo@gmail.com";
-$FROM_EMAIL      = "hello@usesendra.com";
-$FROM_NAME       = "Sendra Monitor";
+$ADMIN_PHONE = sendra_env_required('SENDRA_MONITOR_ADMIN_PHONE');
+$ADMIN_EMAIL = sendra_env_required('SENDRA_MONITOR_ADMIN_EMAIL');
+$FROM_EMAIL = sendra_env_required('SENDRA_ALERT_FROM');
+$FROM_NAME = sendra_env('SENDRA_MONITOR_FROM_NAME') !== ''
+    ? sendra_env('SENDRA_MONITOR_FROM_NAME')
+    : 'Sendra Monitor';
 
 
 $alertCount = 0;

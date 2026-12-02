@@ -96,17 +96,16 @@ final class OnboardingService
             is_array($freshUser) ? $freshUser : []
         );
 
-        if (is_array($freshUser)) {
-            $claim = $this->voucherService()->claimEscrowedForUser($freshUser);
-            if (!empty($claim['claimed_count'])) {
-                $count = (int) $claim['claimed_count'];
-                $plural = $count === 1 ? '' : 's';
-                $this->whatsapp->sendMessage(
-                    $phone,
-                    "🎟️ We found *{$count}* escrowed voucher{$plural} for your phone number. " .
-                    "Complete passkey setup, then type *balance* — we’ll release them to your wallet."
-                );
-            }
+        // Keep escrowed vouchers in escrow until unified passkey setup finishes
+        // (claim runs from unified-passkey-setup.php after wallets are saved).
+        $pendingVouchers = $this->pendingEscrowVoucherCount($phone);
+        if ($pendingVouchers > 0) {
+            $plural = $pendingVouchers === 1 ? '' : 's';
+            $this->whatsapp->sendMessage(
+                $phone,
+                "🎟️ We found *{$pendingVouchers}* escrowed voucher{$plural} for your phone number. " .
+                "They stay in escrow until you finish passkey setup — then we release them to your passkey wallet."
+            );
         }
 
         return ['success' => true, 'account_type' => 'sendra', 'wallet_mode' => 'passkey'];

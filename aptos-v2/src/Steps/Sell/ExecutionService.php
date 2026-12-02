@@ -21,6 +21,7 @@ use AptosV2\Persistence\PendingTransactionRepository;
 use AptosV2\Steps\Kyc\Gate as KycGate;
 use AptosV2\Support\AptosAddress;
 use AptosV2\Support\AptosPasskeyUrls;
+use AptosV2\Support\WalletChoice;
 use AptosV2\Support\ArcAddress;
 use AptosV2\Support\ArcGasFee;
 use AptosV2\Support\ArcPasskeyUrls;
@@ -243,7 +244,10 @@ final class ExecutionService
             return $this->finalizeBoundlessPayWalletPayout($ctx, $sellCtx);
         }
 
-        $sendChain = strtolower((string) ($sellCtx['wallet_chain'] ?? 'aptos'));
+        if ($prompt = $this->requireExplicitWalletChain($ctx, $sellCtx, 'send_naira')) {
+            return $prompt;
+        }
+        $sendChain = strtolower(trim((string) ($sellCtx['wallet_chain'] ?? '')));
         if ($sendChain !== 'stellar' && $sendChain !== 'arc' && \App\Services\SendraAptosRamp::aptosOneClickPaused()) {
             $this->whatsapp->sendMessage($ctx->from, \App\Services\SendraAptosRamp::oneClickPauseMessage());
 
@@ -279,7 +283,7 @@ final class ExecutionService
             }
         }
 
-        $chain = strtolower((string) ($sellCtx['wallet_chain'] ?? 'aptos'));
+        $chain = strtolower(trim((string) ($sellCtx['wallet_chain'] ?? '')));
         if ($chain === 'arc') {
             return $this->queueArcPin($from, $ctx->user, $sellCtx);
         }
@@ -487,7 +491,10 @@ final class ExecutionService
         }
 
         // MoMo is not a Nigerian bank — skip Centiiv name enquiry; queue crypto pin.
-        $chain = strtolower((string) ($sellCtx['wallet_chain'] ?? 'aptos'));
+        if ($prompt = $this->requireExplicitWalletChain($ctx, $sellCtx, 'kora_momo')) {
+            return $prompt;
+        }
+        $chain = strtolower(trim((string) ($sellCtx['wallet_chain'] ?? '')));
         if ($chain === 'arc') {
             return $this->queueArcPin($from, $userRow, $sellCtx);
         }
@@ -894,7 +901,10 @@ final class ExecutionService
             }
         }
 
-        $chain = strtolower((string) ($sellCtx['wallet_chain'] ?? 'aptos'));
+        if ($prompt = $this->requireExplicitWalletChain($ctx, $sellCtx, 'boundlesspay')) {
+            return $prompt;
+        }
+        $chain = strtolower(trim((string) ($sellCtx['wallet_chain'] ?? '')));
         if ($chain === 'arc') {
             return $this->queueArcPin($from, $userRow, $sellCtx);
         }
@@ -914,6 +924,32 @@ final class ExecutionService
         }
 
         return $this->queueOneClickPin($from, $userRow, $sellCtx);
+    }
+
+    /**
+     * Wallet must be chosen in WhatsApp (Aptos / Stellar / Arc). Never guess from balances.
+     *
+     * @param array<string, mixed> $sellCtx
+     */
+    private function requireExplicitWalletChain(StepContext $ctx, array $sellCtx, string $resume): ?StepResult
+    {
+        $chain = strtolower(trim((string) ($sellCtx['wallet_chain'] ?? '')));
+        if (in_array($chain, ['aptos', 'stellar', 'arc'], true)) {
+            return null;
+        }
+
+        $amount = (string) ($sellCtx['crypto_amount'] ?? '');
+        $asset = strtoupper((string) ($sellCtx['asset'] ?? 'USDC'));
+        WalletChoice::prompt(
+            $ctx,
+            "Cash out *{$amount} {$asset}* from which wallet?"
+        );
+
+        $state = $sellCtx;
+        $state['sell_wallet_resume'] = $resume;
+        unset($state['wallet_chain']);
+
+        return StepResult::transition('sell', 'wallet', $state, ['action' => 'sell_wallet_prompt']);
     }
 
     /**

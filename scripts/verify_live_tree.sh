@@ -33,7 +33,7 @@ else
     esac
   done < <(search 'SCRIPT_FILENAME /var/www/sendra/' "$NGINX_SITE" || true)
 
-  for must in webhook.php CentiivWebhook.php BoundlessPayWebhook.php confirm-pin-v2.php unified-passkey-setup.php; do
+  for must in webhook.php CentiivWebhook.php BoundlessPayWebhook.php KoraWebhook.php confirm-pin-v2.php unified-passkey-setup.php; do
     if search_q "SCRIPT_FILENAME ${LIVE}/${must}" "$NGINX_SITE"; then
       ok "nginx ${must} → wallet"
     else

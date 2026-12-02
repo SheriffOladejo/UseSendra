@@ -69,8 +69,8 @@ if (!is_array($event)) {
 }
 
 $bots = require __DIR__ . '/config/Bots.php';
-$logisticsPhoneId = $_ENV['WHATSAPP_LOGISTICS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID') ?: '1097784993409171';
-$aptosPhoneId = $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834';
+$logisticsPhoneId = sendra_env_required('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID');
+$aptosPhoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
 $accessToken = $_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '';
 
 $db = Database::getInstance($bots[$logisticsPhoneId]['db_config'], false)->getConnection();

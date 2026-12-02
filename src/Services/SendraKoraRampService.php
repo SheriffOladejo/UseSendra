@@ -484,11 +484,15 @@ final class SendraKoraRampService
     /** Sendra platform markup (bps) on Kora MoMo NGN funding. */
     public static function sendraFeeBps(): int
     {
-        $raw = trim((string) (
-            $_ENV['SENDRA_KORA_PLATFORM_FEE_BPS']
-            ?? getenv('SENDRA_KORA_PLATFORM_FEE_BPS')
-            ?: ($_ENV['SENDRA_PLATFORM_FEE_BPS'] ?? getenv('SENDRA_PLATFORM_FEE_BPS') ?: '200')
-        ));
+        $raw = $_ENV['SENDRA_KORA_PLATFORM_FEE_BPS'] ?? getenv('SENDRA_KORA_PLATFORM_FEE_BPS');
+        if ($raw === false || $raw === null || (is_string($raw) && trim($raw) === '')) {
+            $raw = $_ENV['SENDRA_PLATFORM_FEE_BPS'] ?? getenv('SENDRA_PLATFORM_FEE_BPS');
+        }
+        if ($raw === false || $raw === null || (is_string($raw) && trim($raw) === '')) {
+            $raw = '200';
+        }
+        $raw = trim((string) $raw);
+        // Allow explicit 0 (PHP '0' is falsy — do not use ?: default).
 
         return max(0, min(1000, is_numeric($raw) ? (int) $raw : 200));
     }
@@ -656,16 +660,16 @@ final class SendraKoraRampService
      */
     public static function koraReservedFundingAccount(): array
     {
-        $acct = trim((string) ($_ENV['SENDRA_KORA_FUNDING_ACCOUNT'] ?? getenv('SENDRA_KORA_FUNDING_ACCOUNT') ?: '1065164118'));
-        $code = trim((string) ($_ENV['SENDRA_KORA_FUNDING_BANK_CODE'] ?? getenv('SENDRA_KORA_FUNDING_BANK_CODE') ?: '090405'));
-        $name = trim((string) ($_ENV['SENDRA_KORA_FUNDING_ACCOUNT_NAME'] ?? getenv('SENDRA_KORA_FUNDING_ACCOUNT_NAME') ?: 'USE-RSRVD'));
-        $bank = trim((string) ($_ENV['SENDRA_KORA_FUNDING_BANK_NAME'] ?? getenv('SENDRA_KORA_FUNDING_BANK_NAME') ?: 'Moniepoint MFB'));
+        $acct = \sendra_env_required('SENDRA_KORA_FUNDING_ACCOUNT');
+        $code = \sendra_env_required('SENDRA_KORA_FUNDING_BANK_CODE');
+        $name = \sendra_env_required('SENDRA_KORA_FUNDING_ACCOUNT_NAME');
+        $bank = \sendra_env_required('SENDRA_KORA_FUNDING_BANK_NAME');
 
         return [
             'account_number' => $acct,
             'bank_code' => SendraCentiivRampService::normalizeCentiivBankCode($code),
-            'account_name' => $name !== '' ? $name : 'USE-RSRVD',
-            'bank_name' => $bank !== '' ? $bank : 'Moniepoint MFB',
+            'account_name' => $name,
+            'bank_name' => $bank,
         ];
     }
 
@@ -737,23 +741,14 @@ final class SendraKoraRampService
             ];
         }
 
-        usleep(2500000);
-        $result = self::convertAndDisburseFromMeta($meta);
-        if (empty($result['success'])) {
-            return [
-                'success' => false,
-                'error' => (string) ($result['error'] ?? 'Kora convert/disburse failed'),
-                'funding_tracking_id' => (string) ($fund['tracking_id'] ?? $tracking),
-                'funding_amount_ngn' => $transferNgn,
-                'raw' => $result,
-            ];
-        }
-
-        return array_merge($result, [
+        // Do not convert here — wait for Kora charge.success webhook (or cron balance poll).
+        return [
+            'success' => true,
+            'awaiting_kora_credit' => true,
             'funding_tracking_id' => (string) ($fund['tracking_id'] ?? $tracking),
             'funding_amount_ngn' => $transferNgn,
-            'ngn_amount' => (float) ($result['ngn_amount'] ?? $netNgn),
-        ]);
+            'ngn_amount' => $netNgn,
+        ];
     }
 
     /**

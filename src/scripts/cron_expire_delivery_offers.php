@@ -3,10 +3,10 @@
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 require dirname(__DIR__, 2) . '/config/bootstrap_env.php';
 
-$host = $_ENV['LOGISTICS_DB_HOST'] ?? getenv('LOGISTICS_DB_HOST') ?: 'localhost';
-$name = $_ENV['LOGISTICS_DB_NAME'] ?? getenv('LOGISTICS_DB_NAME') ?: 'sendra_logistics_db';
-$user = $_ENV['LOGISTICS_DB_USER'] ?? getenv('LOGISTICS_DB_USER') ?: 'developer';
-$pass = $_ENV['LOGISTICS_DB_PASS'] ?? getenv('LOGISTICS_DB_PASS') ?: '';
+$host = sendra_env_required('LOGISTICS_DB_HOST');
+$name = sendra_env_required('LOGISTICS_DB_NAME');
+$user = sendra_env_required('LOGISTICS_DB_USER');
+$pass = sendra_env('LOGISTICS_DB_PASS');
 
 $db = new PDO(
     "mysql:host={$host};dbname={$name};charset=utf8mb4",

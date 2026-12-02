@@ -15,7 +15,7 @@ require dirname(__DIR__, 2) . '/config/Database.php';
 use App\Services\SendraDayaWebhookService;
 
 $bots = require dirname(__DIR__, 2) . '/config/Bots.php';
-$aptosPhoneId = $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '';
+$aptosPhoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
 $bot = $bots[$aptosPhoneId] ?? null;
 if ($bot === null) {
     fwrite(STDERR, "Unknown WHATSAPP_APTOS_PHONE_NUMBER_ID\n");

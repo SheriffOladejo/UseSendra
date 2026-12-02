@@ -79,7 +79,7 @@ if (!is_dir($logDir)) {
 
 try {
     $bots = require __DIR__ . '/config/Bots.php';
-    $aptosPhoneId = (string) ($_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834');
+    $aptosPhoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
     $accessToken = (string) ($_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '');
     $aptosDb = Database::getInstance($bots[$aptosPhoneId]['db_config'], false)->getConnection();
 

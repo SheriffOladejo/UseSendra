@@ -364,7 +364,7 @@ final class SendraTxMonitorService
         $lines[] = 'https://usesendra.com/aptos/admin/monitoring';
 
         $body = implode("\n", $lines);
-        $from = trim((string) ($_ENV['SENDRA_ALERT_FROM'] ?? getenv('SENDRA_ALERT_FROM') ?: 'hello@usesendra.com'));
+        $from = \sendra_env_required('SENDRA_ALERT_FROM');
         $ok = false;
         foreach ($recipients as $to) {
             if ($this->sendMail($to, $from, $subject, $body)) {

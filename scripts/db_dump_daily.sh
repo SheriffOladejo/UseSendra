@@ -15,15 +15,22 @@ if [[ -f "${ENV_FILE}" ]]; then
   set +a
 fi
 
-APTOS_DB_HOST="${APTOS_DB_HOST:-localhost}"
-APTOS_DB_NAME="${APTOS_DB_NAME:-sendra_db}"
-APTOS_DB_USER="${APTOS_DB_USER:-developer}"
-APTOS_DB_PASS="${APTOS_DB_PASS:-}"
+require_env () {
+  local key="$1"
+  if [[ -z "${!key:-}" ]]; then
+    echo "Missing required environment variable: ${key}" >&2
+    exit 1
+  fi
+}
 
-LOGISTICS_DB_HOST="${LOGISTICS_DB_HOST:-localhost}"
-LOGISTICS_DB_NAME="${LOGISTICS_DB_NAME:-sendra_logistics_db}"
-LOGISTICS_DB_USER="${LOGISTICS_DB_USER:-developer}"
-LOGISTICS_DB_PASS="${LOGISTICS_DB_PASS:-}"
+require_env APTOS_DB_HOST
+require_env APTOS_DB_NAME
+require_env APTOS_DB_USER
+# APTOS_DB_PASS may be empty only if the DB user has no password
+
+require_env LOGISTICS_DB_HOST
+require_env LOGISTICS_DB_NAME
+require_env LOGISTICS_DB_USER
 
 BACKUP_DIR="${SENDRA_DB_BACKUP_DIR:-/var/backups/sendra/mysql}"
 RETENTION_DAYS="${SENDRA_DB_BACKUP_RETENTION_DAYS:-183}"
@@ -54,10 +61,10 @@ dump_one () {
   echo "Wrote ${out}"
 }
 
-dump_one "${APTOS_DB_HOST}" "${APTOS_DB_NAME}" "${APTOS_DB_USER}" "${APTOS_DB_PASS}"
+dump_one "${APTOS_DB_HOST}" "${APTOS_DB_NAME}" "${APTOS_DB_USER}" "${APTOS_DB_PASS:-}"
 
-if MYSQL_PWD="${LOGISTICS_DB_PASS}" mysql --host="${LOGISTICS_DB_HOST}" --user="${LOGISTICS_DB_USER}" -e "USE \`${LOGISTICS_DB_NAME}\`;" &>/dev/null; then
-  dump_one "${LOGISTICS_DB_HOST}" "${LOGISTICS_DB_NAME}" "${LOGISTICS_DB_USER}" "${LOGISTICS_DB_PASS}"
+if MYSQL_PWD="${LOGISTICS_DB_PASS:-}" mysql --host="${LOGISTICS_DB_HOST}" --user="${LOGISTICS_DB_USER}" -e "USE \`${LOGISTICS_DB_NAME}\`;" &>/dev/null; then
+  dump_one "${LOGISTICS_DB_HOST}" "${LOGISTICS_DB_NAME}" "${LOGISTICS_DB_USER}" "${LOGISTICS_DB_PASS:-}"
 else
   echo "Skipping logistics dump: database '${LOGISTICS_DB_NAME}' not reachable."
 fi

@@ -3,11 +3,11 @@
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 require dirname(__DIR__, 2) . '/config/bootstrap_env.php';
 
-$host = $_ENV['LOGISTICS_DB_HOST'] ?? getenv('LOGISTICS_DB_HOST') ?: 'localhost';
-$name = $_ENV['LOGISTICS_DB_NAME'] ?? getenv('LOGISTICS_DB_NAME') ?: 'sendra_logistics_db';
-$user = $_ENV['LOGISTICS_DB_USER'] ?? getenv('LOGISTICS_DB_USER') ?: 'developer';
-$pass = $_ENV['LOGISTICS_DB_PASS'] ?? getenv('LOGISTICS_DB_PASS') ?: '';
-$phoneId = $_ENV['WHATSAPP_LOGISTICS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID') ?: '1097784993409171';
+$host = sendra_env_required('LOGISTICS_DB_HOST');
+$name = sendra_env_required('LOGISTICS_DB_NAME');
+$user = sendra_env_required('LOGISTICS_DB_USER');
+$pass = sendra_env('LOGISTICS_DB_PASS');
+$phoneId = sendra_env_required('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID');
 $token = $_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '';
 
 $pdo = new PDO(

@@ -157,7 +157,7 @@ if ($claims === null && !isset($_GET['api'])) {
 
 $db = PinConfirmBootstrap::connectAptosDb();
 $accessToken = (string) ($_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '');
-$phoneNumberId = (string) ($_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834');
+$phoneNumberId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
 $whatsapp = new WhatsAppService($accessToken, $phoneNumberId);
 $userModel = new User($db);
 $kycService = new SendraKycService();

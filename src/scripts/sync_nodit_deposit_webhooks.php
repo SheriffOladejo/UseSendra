@@ -48,10 +48,10 @@ if (!$webhookApiOk && !$dryRun) {
     }
 }
 
-$host = $_ENV['APTOS_DB_HOST'] ?? getenv('APTOS_DB_HOST') ?: 'localhost';
-$name = $_ENV['APTOS_DB_NAME'] ?? getenv('APTOS_DB_NAME') ?: 'sendra_db';
-$user = $_ENV['APTOS_DB_USER'] ?? getenv('APTOS_DB_USER') ?: 'developer';
-$pass = $_ENV['APTOS_DB_PASS'] ?? getenv('APTOS_DB_PASS') ?: '';
+$host = sendra_env_required('APTOS_DB_HOST');
+$name = sendra_env_required('APTOS_DB_NAME');
+$user = sendra_env_required('APTOS_DB_USER');
+$pass = sendra_env('APTOS_DB_PASS');
 
 $pdo = new PDO("mysql:host={$host};dbname={$name};charset=utf8mb4", $user, $pass, [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,

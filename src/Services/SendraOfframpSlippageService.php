@@ -258,7 +258,7 @@ final class SendraOfframpSlippageService
             require_once $bootstrap;
         }
         $bots = require $root . '/config/Bots.php';
-        $phoneId = (string) ($_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834');
+        $phoneId = \sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
         $dbConfig = $bots[$phoneId]['db_config'] ?? null;
         if (!is_array($dbConfig) || !is_array($dbConfig['live'] ?? null)) {
             throw new \RuntimeException('Aptos DB config missing');

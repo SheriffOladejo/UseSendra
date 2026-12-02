@@ -59,7 +59,7 @@ $storedRef = null;
 $receiptEvent = $event;
 try {
     $bots = require dirname(__DIR__, 2) . '/config/Bots.php';
-    $phoneId = (string) ($_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? '851265871413834');
+    $phoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
     $cfg = $bots[$phoneId]['db_config'] ?? null;
     if (is_array($cfg)) {
         $aptosDb = Database::getInstance($cfg, false)->getConnection();

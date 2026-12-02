@@ -35,7 +35,12 @@ final class SendraDayaPolymarketService
 
     public function developerFeePct(): string
     {
-        $raw = trim((string) ($_ENV['SENDRA_DAYA_DEVELOPER_FEE_PCT'] ?? getenv('SENDRA_DAYA_DEVELOPER_FEE_PCT') ?: '0.5'));
+        $raw = $_ENV['SENDRA_DAYA_DEVELOPER_FEE_PCT'] ?? getenv('SENDRA_DAYA_DEVELOPER_FEE_PCT');
+        if ($raw === false || $raw === null) {
+            $raw = '';
+        }
+        $raw = trim((string) $raw);
+        // Allow explicit 0 (PHP '0' is falsy — do not use ?: default).
         if ($raw === '' || !is_numeric($raw)) {
             return '0.5';
         }

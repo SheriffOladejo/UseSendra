@@ -10,7 +10,7 @@ require __DIR__ . '/../../config/bootstrap_env.php';
 require __DIR__ . '/../../config/Database.php';
 
 $bots = require __DIR__ . '/../../config/Bots.php';
-$logisticsPhoneId = $_ENV['WHATSAPP_LOGISTICS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID') ?: '1097784993409171';
+$logisticsPhoneId = sendra_env_required('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID');
 $db = Database::getInstance($bots[$logisticsPhoneId]['db_config'], false)->getConnection();
 
 $accessToken = $_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '';

@@ -582,6 +582,15 @@ final class SendraVoucherService
             return ['success' => true, 'user' => $user];
         }
 
+        // Passkey-first recipients must finish passkey setup before claim; do not
+        // auto-provision a custodial wallet that would pull funds off the passkey path.
+        if ($this->prefersPasskeyWithoutCredential($user, $chain)) {
+            return [
+                'success' => false,
+                'error' => 'Recipient ' . $this->chainLabel($chain) . ' passkey wallet not set up yet.',
+            ];
+        }
+
         if ($chain === 'stellar') {
             $out = (new StellarWalletService($this->userModel, $this->stellarClient))->provision($phone, $user);
             if (empty($out['success'])) {
@@ -612,6 +621,23 @@ final class SendraVoucherService
             'stellar' => StellarPasskeyUrls::shouldUsePasskeyForStellar($user),
             'arc' => ArcPasskeyUrls::shouldUsePasskeyForArc($user),
             default => AptosPasskeyUrls::shouldUsePasskeyForAptos($user),
+        };
+    }
+
+    /**
+     * Preferred passkey but credential / address not registered yet.
+     *
+     * @param array<string, mixed> $user
+     */
+    private function prefersPasskeyWithoutCredential(array $user, string $chain): bool
+    {
+        return match ($chain) {
+            'stellar' => strtolower(trim((string) ($user['preferred_stellar_wallet'] ?? 'custodial'))) === 'passkey'
+                && StellarAddress::passkeyFromUser($user) === null,
+            'arc' => strtolower(trim((string) ($user['preferred_arc_wallet'] ?? 'custodial'))) === 'passkey'
+                && ArcAddress::passkeyFromUser($user) === null,
+            default => strtolower(trim((string) ($user['preferred_aptos_wallet'] ?? 'custodial'))) === 'passkey'
+                && AptosAddress::passkeyFromUser($user) === null,
         };
     }
 

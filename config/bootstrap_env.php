@@ -15,6 +15,8 @@ if (is_readable($aptosServiceRoot . '/.env')) {
     $aptosServiceDotenv->safeLoad();
 }
 
+require_once __DIR__ . '/env.php';
+
 // Unify log file for webhook + CLI/cron (optional; e.g. same path as webhook.php ini for php-debug.log)
 $sendraPhpLog = (string) ($_ENV['SENDRA_PHP_ERROR_LOG'] ?? getenv('SENDRA_PHP_ERROR_LOG') ?: '');
 if ($sendraPhpLog !== '') {

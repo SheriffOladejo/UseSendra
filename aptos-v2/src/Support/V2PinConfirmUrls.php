@@ -15,20 +15,12 @@ final class V2PinConfirmUrls
 {
     public static function aptosPhoneNumberId(): string
     {
-        return (string) (
-            $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID']
-            ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID')
-            ?: '851265871413834'
-        );
+        return \sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
     }
 
     public static function logisticsPhoneNumberId(): string
     {
-        return (string) (
-            $_ENV['WHATSAPP_LOGISTICS_PHONE_NUMBER_ID']
-            ?? getenv('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID')
-            ?: '1097784993409171'
-        );
+        return \sendra_env_required('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID');
     }
 
     /**

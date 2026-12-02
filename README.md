@@ -40,6 +40,7 @@ cron, and MySQL. The old paths `/var/www/html/coinectra` and
 | Centiiv webhook | `https://usesendra.com/CentiivWebhook.php` | `/var/www/sendra/wallet/CentiivWebhook.php` |
 | Daya webhook | `https://usesendra.com/DayaWebhook.php` | `/var/www/sendra/wallet/DayaWebhook.php` |
 | BoundlessPay webhook | `https://usesendra.com/BoundlessPayWebhook.php` | `/var/www/sendra/wallet/BoundlessPayWebhook.php` |
+| Kora webhook | `https://usesendra.com/KoraWebhook.php` | `/var/www/sendra/wallet/KoraWebhook.php` |
 | PIN (legacy / v2) | `/confirm-pin.php`, `/confirm-pin-v2.php` | matching files in `wallet/` |
 | Passkey setup / confirm | `/unified-passkey-setup.php`, `/*-passkey-*.php` | matching files in `wallet/` |
 | KYC | `/kyc-verify.php` | `wallet/kyc-verify.php` |
@@ -74,6 +75,7 @@ returns 404. PHP-FPM is 8.2 (`unix:/run/php/php8.2-fpm.sock`).
 | `nodit.php`, `aptos_indexer_webhook.php` | Aptos deposit / indexer callbacks |
 | `CentiivWebhook.php` | Centiiv fiat on-ramp, off-ramp, intermediary disburse |
 | `DayaWebhook.php` | Daya ramp callback |
+| `KoraWebhook.php` | Kora credits (`charge.*`) + payout debits (`transfer.*`) |
 | `PaystackWebhook.php` | Paystack |
 | `monitor.php` | Anomaly cron (large tx, velocity, failure spike, aptos-service and arc-service health) |
 | `aptos-v2/` | Live Aptos WhatsApp bot (step router). Read `aptos-v2/README.md` |
@@ -423,13 +425,13 @@ Flags in `wallet/.env`:
   - `SENDRA_BOUNDLESSPAY_PLATFORM_FEE_BPS` — Sendra markup on XOF funding (default `200` = 2%).
   - `SENDRA_BOUNDLESSPAY_TRANSFER_FEE_BPS` — BP MoMo fee cushion (default `0` until BP publishes a schedule).
   - `SENDRA_BOUNDLESSPAY_DEPOSIT_FEE_BPS` — BP wallet deposit cushion (default `0`).
-  - `SENDRA_KORA_PLATFORM_FEE_BPS` — Sendra markup on Kora funding (promo `0` through end Nov; restore `200` after).
+  - `SENDRA_KORA_PLATFORM_FEE_BPS` — Sendra markup on Kora funding (default `200` = 2%).
   - Centiiv intermediary NGN disburse: `SENDRA_CENTIIV_DISBURSE_FEE_NGN_LOW` / `_HIGH` / `_THRESHOLD_NGN` (default ₦50 / ₦100 / ₦10k).
 
 ## Safe debugging rules
 
 - Read logs, DB rows, and code before changing state.
-- Do not send user messages or trigger payouts unless the user asked.
+- Do not send user WhatsApp (or trigger payouts) unless the user asked — **even inside the 24h window**. No debug pings to end users. See `.cursor/rules/no-debug-whatsapp.mdc`.
 - Do not assume a flow is still on a legacy controller. Aptos chat is v2. Confirm with `config/Bots.php` and `aptos-v2/src/Bootstrap/Kernel.php`.
 - Fix production in `/var/www/sendra/wallet` (and `public/` only for assets or the thin API front controllers). Do not edit `app/` or `archive/`.
 - Delete temporary debug files when you are done.

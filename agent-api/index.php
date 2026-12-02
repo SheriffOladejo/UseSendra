@@ -26,9 +26,7 @@ use App\Controllers\AgentApiController;
 use App\Services\WhatsAppService;
 
 $bots = require $root . '/config/Bots.php';
-$aptosPhoneId = $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID']
-    ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID')
-    ?: '851265871413834';
+$aptosPhoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
 $dbConfig = $bots[$aptosPhoneId]['db_config'] ?? null;
 
 if ($dbConfig === null) {

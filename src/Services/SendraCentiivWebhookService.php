@@ -1501,8 +1501,13 @@ final class SendraCentiivWebhookService
         if (is_array($pendingMeta['sell_ctx'] ?? null)) {
             $meta = array_merge($pendingMeta['sell_ctx'], $pendingMeta);
         }
-        if (!empty($meta['kora_disburse_reference']) || !empty($meta['kora_disburse_started'])) {
-            error_log('CENTIIV WEBHOOK Kora: already started for order ' . $orderLabel);
+        if (!empty($meta['kora_disburse_reference'])) {
+            error_log('CENTIIV WEBHOOK Kora: already disbursed for order ' . $orderLabel);
+
+            return true;
+        }
+        if (!empty($meta['kora_funding_tracking_id']) && !empty($meta['awaiting_kora_credit'])) {
+            error_log('CENTIIV WEBHOOK Kora: already funded awaiting credit order=' . $orderLabel);
 
             return true;
         }
@@ -1511,10 +1516,7 @@ final class SendraCentiivWebhookService
         $row = $this->centiiv_sendra_find_pending_row_for_order($aptosDb, $orderLabel);
         $pendingId = is_array($row) ? (string) ($row['id'] ?? '') : '';
         if ($pendingId !== '') {
-            $cryptoPatch = [
-                'kora_disburse_started' => true,
-                'kora_disburse_started_at' => gmdate('c'),
-            ];
+            $cryptoPatch = [];
             if (isset($meta['centiiv_crypto_received']) && is_numeric($meta['centiiv_crypto_received'])) {
                 $cryptoPatch['centiiv_crypto_received'] = $meta['centiiv_crypto_received'];
                 $cryptoPatch['centiiv_usdc_amount'] = $meta['centiiv_usdc_amount'] ?? $meta['centiiv_crypto_received'];
@@ -1523,10 +1525,13 @@ final class SendraCentiivWebhookService
             if (isset($meta['centiiv_order_rate']) && is_numeric($meta['centiiv_order_rate'])) {
                 $cryptoPatch['centiiv_order_rate'] = $meta['centiiv_order_rate'];
             }
-            $repo->mergeMeta($pendingId, $cryptoPatch);
+            if ($cryptoPatch !== []) {
+                $repo->mergeMeta($pendingId, $cryptoPatch);
+            }
         }
 
         // Centiiv NGN pool → Kora reserved Moniepoint (grossed for 1.91% deposit when sized).
+        // Convert waits for Kora charge.success webhook (or cron balance poll) — no usleep race.
         $transferNgn = (float) ($meta['kora_transfer_ngn'] ?? 0);
         if ($transferNgn < 100) {
             $netNgn = (float) ($meta['kora_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
@@ -1535,53 +1540,34 @@ final class SendraCentiivWebhookService
                 $transferNgn = round($netNgn * 10000 / $den, 2);
             }
         }
-        if ($transferNgn >= 100 && empty($meta['kora_funding_tracking_id'])) {
-            // No mid-flow WA — user gets the receipt when payout completes (errors still notified).
-            // Empty trackingId → fundKoraReservedFromCentiiv generates a UUID (Centiiv requirement).
-            $fund = SendraKoraRampService::fundKoraReservedFromCentiiv(
-                $transferNgn,
-                '',
-                'Sendra Kora MoMo ' . $phone
-            );
-            if (empty($fund['success'])) {
-                $err = (string) ($fund['error'] ?? 'Could not fund Kora');
-                error_log('CENTIIV WEBHOOK Kora funding failed order=' . $orderLabel . ' err=' . $err);
-                if ($pendingId !== '') {
-                    $repo->mergeMeta($pendingId, [
-                        'kora_funding_error' => $err,
-                        'kora_disburse_error' => $err,
-                        'kora_disburse_failed_at' => gmdate('c'),
-                        'kora_disburse_started' => false,
-                    ]);
-                }
-                if ($phone !== '') {
-                    $wa->sendMessage(
-                        $phone,
-                        "❌ MoMo payout could not be funded after your Naira payment.\n\n"
-                        . "{$err}\n\nSupport: support@usesendra.com (ref `{$orderLabel}`)"
-                    );
-                }
+        if ($transferNgn < 100) {
+            error_log('CENTIIV WEBHOOK Kora: missing transfer NGN order=' . $orderLabel);
 
-                return false;
-            }
+            return false;
+        }
+        if (!empty($meta['kora_funding_tracking_id'])) {
             if ($pendingId !== '') {
                 $repo->mergeMeta($pendingId, [
-                    'kora_funding_tracking_id' => (string) ($fund['tracking_id'] ?? ''),
-                    'kora_funding_amount_ngn' => $transferNgn,
-                    'kora_funding_at' => gmdate('c'),
+                    'awaiting_kora_credit' => true,
+                    'awaiting_centiiv_va_deposit' => false,
                 ]);
             }
-            $meta['kora_funding_tracking_id'] = (string) ($fund['tracking_id'] ?? '');
-            // Brief settle window for Moniepoint → Kora reserved balance.
-            usleep(2500000);
+            error_log('CENTIIV WEBHOOK Kora: funding already sent awaiting credit order=' . $orderLabel);
+
+            return true;
         }
 
-        $result = SendraKoraRampService::convertAndDisburseFromMeta($meta);
-        if (empty($result['success'])) {
-            $err = (string) ($result['error'] ?? 'Kora payout failed');
-            error_log('CENTIIV WEBHOOK Kora convert/disburse failed order=' . $orderLabel . ' err=' . $err);
+        $fund = SendraKoraRampService::fundKoraReservedFromCentiiv(
+            $transferNgn,
+            '',
+            'Sendra Kora MoMo ' . $phone
+        );
+        if (empty($fund['success'])) {
+            $err = (string) ($fund['error'] ?? 'Could not fund Kora');
+            error_log('CENTIIV WEBHOOK Kora funding failed order=' . $orderLabel . ' err=' . $err);
             if ($pendingId !== '') {
                 $repo->mergeMeta($pendingId, [
+                    'kora_funding_error' => $err,
                     'kora_disburse_error' => $err,
                     'kora_disburse_failed_at' => gmdate('c'),
                 ]);
@@ -1589,32 +1575,27 @@ final class SendraCentiivWebhookService
             if ($phone !== '') {
                 $wa->sendMessage(
                     $phone,
-                    "❌ MoMo payout could not be completed after funding.\n\n"
+                    "❌ MoMo payout could not be funded after your Naira payment.\n\n"
                     . "{$err}\n\nSupport: support@usesendra.com (ref `{$orderLabel}`)"
                 );
             }
 
             return false;
         }
-
-        $ref = (string) ($result['transfer_reference'] ?? '');
-        $destAmt = (float) ($result['dest_amount'] ?? 0);
-        $destCcy = strtoupper((string) ($meta['kora_dest_currency'] ?? $meta['fiat'] ?? ''));
         if ($pendingId !== '') {
             $repo->mergeMeta($pendingId, [
-                'kora_disburse_reference' => $ref,
-                'kora_disburse_dest_amount' => $destAmt,
-                'kora_disburse_status' => 'submitted',
-                'kora_disburse_completed_at' => gmdate('c'),
-                'status_hint' => 'kora_submitted',
+                'kora_funding_tracking_id' => (string) ($fund['tracking_id'] ?? ''),
+                'kora_funding_amount_ngn' => $transferNgn,
+                'kora_funding_at' => gmdate('c'),
+                'awaiting_kora_credit' => true,
                 'awaiting_centiiv_va_deposit' => false,
+                'status_hint' => 'kora_awaiting_credit',
             ]);
         }
-        // Skip mid-flow "submitted" text — send receipt only.
-        if ($phone !== '') {
-            $this->centiiv_sendra_send_kora_receipt($wa, $phone, $result, $meta, $row, $pendingId, $repo);
-        }
-        error_log('CENTIIV WEBHOOK Kora payout submitted order=' . $orderLabel . ' ref=' . $ref);
+        error_log(
+            'CENTIIV WEBHOOK Kora funded awaiting credit order=' . $orderLabel
+            . ' tracking=' . (string) ($fund['tracking_id'] ?? '')
+        );
 
         return true;
     }

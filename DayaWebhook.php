@@ -44,7 +44,7 @@ if (!is_array($event)) {
 error_log('DAYA WEBHOOK: ' . (string) ($event['event'] ?? '') . ' id=' . (string) ($event['id'] ?? ''));
 
 $bots = require __DIR__ . '/config/Bots.php';
-$aptosPhoneId = $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834';
+$aptosPhoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
 $db = Database::getInstance($bots[$aptosPhoneId]['db_config'], false)->getConnection();
 
 try {

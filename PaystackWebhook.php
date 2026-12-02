@@ -20,7 +20,7 @@ use App\Models\LogisticsUser;
 use App\Services\LogisticsAfterDriverFeePaidService;
 use App\Services\WhatsAppService;
 
-$logisticsPhoneId = $_ENV['WHATSAPP_LOGISTICS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID') ?: '1097784993409171';
+$logisticsPhoneId = sendra_env_required('WHATSAPP_LOGISTICS_PHONE_NUMBER_ID');
 
 $db = Database::getInstance($bots[$logisticsPhoneId]['db_config'], false)->getConnection();
 

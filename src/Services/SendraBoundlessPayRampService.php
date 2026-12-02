@@ -648,11 +648,15 @@ final class SendraBoundlessPayRampService
      */
     public static function sendraFeeBps(): int
     {
-        $raw = trim((string) (
-            $_ENV['SENDRA_BOUNDLESSPAY_PLATFORM_FEE_BPS']
-            ?? getenv('SENDRA_BOUNDLESSPAY_PLATFORM_FEE_BPS')
-            ?: ($_ENV['SENDRA_PLATFORM_FEE_BPS'] ?? getenv('SENDRA_PLATFORM_FEE_BPS') ?: '200')
-        ));
+        $raw = $_ENV['SENDRA_BOUNDLESSPAY_PLATFORM_FEE_BPS'] ?? getenv('SENDRA_BOUNDLESSPAY_PLATFORM_FEE_BPS');
+        if ($raw === false || $raw === null || (is_string($raw) && trim($raw) === '')) {
+            $raw = $_ENV['SENDRA_PLATFORM_FEE_BPS'] ?? getenv('SENDRA_PLATFORM_FEE_BPS');
+        }
+        if ($raw === false || $raw === null || (is_string($raw) && trim($raw) === '')) {
+            $raw = '200';
+        }
+        $raw = trim((string) $raw);
+        // Allow explicit 0 (PHP '0' is falsy — do not use ?: default).
 
         return max(0, min(1000, is_numeric($raw) ? (int) $raw : 200));
     }

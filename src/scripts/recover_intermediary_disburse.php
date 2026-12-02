@@ -25,7 +25,7 @@ if ($orderId === '') {
 }
 
 $botConfigs = require dirname(__DIR__, 2) . '/config/Bots.php';
-$aptosPhoneId = (string) ($_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834');
+$aptosPhoneId = sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
 $accessToken = (string) ($_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '');
 $botConfig = $botConfigs[$aptosPhoneId] ?? reset($botConfigs);
 $db = Database::getInstance($botConfig['db_config'], useReplica: false)->getConnection();

@@ -420,14 +420,11 @@ final class SendraDayaWebhookService
         PendingTransactionRepository $repo
     ): void {
         $pendingId = (string) ($pending['id'] ?? '');
-        if (!empty($meta['kora_disburse_reference']) || !empty($meta['kora_disburse_started'])) {
+        if (!empty($meta['kora_disburse_reference'])) {
             return;
         }
-        if ($pendingId !== '') {
-            $repo->mergeMeta($pendingId, [
-                'kora_disburse_started' => true,
-                'kora_disburse_started_at' => gmdate('c'),
-            ]);
+        if (!empty($meta['kora_funding_tracking_id']) && !empty($meta['awaiting_kora_credit'])) {
+            return;
         }
 
         if ($phone !== '') {
@@ -450,14 +447,13 @@ final class SendraDayaWebhookService
                 $repo->mergeMeta($pendingId, [
                     'kora_disburse_error' => $err,
                     'kora_disburse_failed_at' => gmdate('c'),
-                    'kora_disburse_started' => false,
                     'kora_funding_tracking_id' => (string) ($result['funding_tracking_id'] ?? ''),
                 ]);
             }
             if ($phone !== '') {
                 $wa->sendMessage(
                     $phone,
-                    "❌ MoMo payout could not be completed after settlement.\n\n"
+                    "❌ MoMo payout could not be funded after settlement.\n\n"
                     . "{$err}\n\nSupport: support@usesendra.com (ref `{$orderLabel}`)"
                 );
             }
@@ -465,33 +461,20 @@ final class SendraDayaWebhookService
             return;
         }
 
-        $ref = (string) ($result['transfer_reference'] ?? '');
-        $destAmt = (float) ($result['dest_amount'] ?? 0);
-        $destCcy = strtoupper((string) ($meta['kora_dest_currency'] ?? $meta['fiat'] ?? 'GHS'));
+        // Fund only — convert waits for Kora charge.success / cron balance poll; receipt on transfer.success.
         if ($pendingId !== '') {
             $repo->mergeMeta($pendingId, [
                 'kora_funding_tracking_id' => (string) ($result['funding_tracking_id'] ?? ''),
                 'kora_funding_amount_ngn' => (float) ($result['funding_amount_ngn'] ?? 0),
-                'kora_disburse_reference' => $ref,
-                'kora_disburse_dest_amount' => $destAmt,
-                'kora_disburse_status' => 'submitted',
-                'kora_disburse_completed_at' => gmdate('c'),
-                'status_hint' => 'kora_submitted',
+                'kora_funding_at' => gmdate('c'),
+                'awaiting_kora_credit' => true,
+                'status_hint' => 'kora_awaiting_credit',
             ]);
         }
-
-        if ($phone !== '') {
-            $amtLabel = $destAmt > 0
-                ? (number_format($destAmt, 2, '.', ',') . ' ' . $destCcy)
-                : $destCcy;
-            $wa->sendMessage(
-                $phone,
-                "✅ *MoMo payout submitted*\n\n"
-                . "Amount: *{$amtLabel}*\n"
-                . ($ref !== '' ? "Ref: `{$ref}`\n" : '')
-            );
-            $this->sendKoraMomoReceipt($wa, $phone, $result, $meta, $pending, $pendingId, $repo);
-        }
+        error_log(
+            'Sendra Daya Kora funded awaiting credit pending=' . $pendingId
+            . ' tracking=' . (string) ($result['funding_tracking_id'] ?? '')
+        );
     }
 
     /**
@@ -717,7 +700,7 @@ final class SendraDayaWebhookService
     private function whatsappFor(string $phone, array $meta): WhatsAppService
     {
         $bots = require dirname(__DIR__, 2) . '/config/Bots.php';
-        $aptosPhoneId = $_ENV['WHATSAPP_APTOS_PHONE_NUMBER_ID'] ?? getenv('WHATSAPP_APTOS_PHONE_NUMBER_ID') ?: '851265871413834';
+        $aptosPhoneId = \sendra_env_required('WHATSAPP_APTOS_PHONE_NUMBER_ID');
         $phoneId = WhatsAppBotResolver::resolvePhoneNumberIdForOutbound($this->db, $phone, $meta, (string) $aptosPhoneId);
         $token = (string) ($_ENV['WHATSAPP_ACCESS_TOKEN'] ?? getenv('WHATSAPP_ACCESS_TOKEN') ?: '');
         if (isset($bots[$phoneId]['token']) && is_string($bots[$phoneId]['token']) && $bots[$phoneId]['token'] !== '') {

@@ -82,6 +82,28 @@ final class WalletStep extends AbstractStep
             }
         }
 
+        // Resume MoMo / naira finalize after an explicit WhatsApp wallet pick.
+        $resume = strtolower(trim((string) $ctx->stateValue('sell_wallet_resume', '')));
+        $payoutRail = strtolower(trim((string) $ctx->stateValue('payout_rail', '')));
+        $accountName = trim((string) $ctx->stateValue('account_name', ''));
+        if ($resume !== '' || ($accountName !== '' && $amountStr !== '' && $asset !== ''
+            && in_array($payoutRail, ['kora', 'boundlesspay'], true))) {
+            $sellCtx = $ctx->state;
+            $sellCtx['wallet_chain'] = $chain;
+            unset($sellCtx['sell_wallet_resume']);
+            /** @var ExecutionService $executor */
+            $executor = $ctx->services->get('sell_execution');
+            $patched = $ctx->withState($sellCtx);
+            if ($resume === 'boundlesspay' || $payoutRail === 'boundlesspay') {
+                return $executor->finalizeBoundlessPayWalletPayout($patched, $sellCtx);
+            }
+            if ($resume === 'send_naira') {
+                return $executor->finalizeSendNairaAfterSizing($patched, $sellCtx);
+            }
+
+            return $executor->finalizeKoraMomoPayout($patched, $sellCtx);
+        }
+
         if ($fiat === 'XOF') {
             $country = (string) $ctx->stateValue('xof_country', '');
             $presetAccount = (string) $ctx->stateValue('preset_account', '');

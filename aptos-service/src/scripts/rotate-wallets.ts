@@ -26,9 +26,14 @@ async function main(): Promise<void> {
     throw new Error('NEW_ENCRYPTION_KEY must be set in aptos-service/.env');
   }
 
-  const dbHost = process.env.APTOS_DB_HOST || 'localhost';
-  const dbName = process.env.APTOS_DB_NAME || 'sendra_db';
-  const dbUser = process.env.APTOS_DB_USER || 'developer';
+  const requireEnv = (key: string): string => {
+    const v = (process.env[key] || '').trim();
+    if (!v) throw new Error(`Missing required environment variable: ${key}`);
+    return v;
+  };
+  const dbHost = requireEnv('APTOS_DB_HOST');
+  const dbName = requireEnv('APTOS_DB_NAME');
+  const dbUser = requireEnv('APTOS_DB_USER');
   const dbPass = process.env.APTOS_DB_PASS || '';
 
   const conn = await mysql.createConnection({

@@ -37,6 +37,59 @@ final class SendraKoraApiClient
     }
 
     /**
+     * Verify Kora webhook signature (x-korapay-signature).
+     * HMAC-SHA256 of json_encode($payload['data']) with the secret key.
+     * Uses serialize_precision=-1 so amount floats match Kora's canonical JSON.
+     *
+     * @param array<string, mixed> $payload Decoded webhook body
+     */
+    public static function verifyWebhookSignature(string $signatureHeader, array $payload): bool
+    {
+        $signatureHeader = trim($signatureHeader);
+        $secret = self::secretKey();
+        if ($signatureHeader === '' || $secret === '') {
+            return false;
+        }
+        $data = $payload['data'] ?? null;
+        if (!is_array($data)) {
+            return false;
+        }
+        $prev = ini_get('serialize_precision');
+        ini_set('serialize_precision', '-1');
+        $canonical = json_encode($data, JSON_UNESCAPED_SLASHES);
+        if ($prev !== false) {
+            ini_set('serialize_precision', (string) $prev);
+        }
+        if (!is_string($canonical) || $canonical === '') {
+            return false;
+        }
+        $expected = hash_hmac('sha256', $canonical, $secret);
+
+        return hash_equals($expected, $signatureHeader);
+    }
+
+    /**
+     * Available balance for a currency from GET /balances (0 if missing).
+     */
+    public static function availableBalance(string $currency): float
+    {
+        $ccy = strtoupper(trim($currency));
+        if ($ccy === '') {
+            return 0.0;
+        }
+        $res = self::balances();
+        if (empty($res['success'])) {
+            return 0.0;
+        }
+        $root = is_array($res['data'] ?? null) ? $res['data'] : [];
+        $inner = is_array($root['data'] ?? null) ? $root['data'] : $root;
+        $row = is_array($inner[$ccy] ?? null) ? $inner[$ccy] : [];
+        $avail = $row['available_balance'] ?? $row['available'] ?? 0;
+
+        return is_numeric($avail) ? (float) $avail : 0.0;
+    }
+
+    /**
      * @param array<string, mixed>|null $body
      * @param array<string, string> $extraHeaders
      * @return array{success: bool, http_status: int, data?: array<string, mixed>, error?: string, raw?: string}

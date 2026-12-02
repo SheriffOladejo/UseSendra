@@ -10,10 +10,10 @@ use App\Services\AptosLabsClient;
 use App\Services\NoditIndexerDepositService;
 use App\Services\WebhookAuthService;
 
-$DB_HOST = $_ENV['APTOS_DB_HOST'] ?? getenv('APTOS_DB_HOST') ?: 'localhost';
-$DB_NAME = $_ENV['APTOS_DB_NAME'] ?? getenv('APTOS_DB_NAME') ?: 'sendra_db';
-$DB_USER = $_ENV['APTOS_DB_USER'] ?? getenv('APTOS_DB_USER') ?: 'developer';
-$DB_PASS = $_ENV['APTOS_DB_PASS'] ?? getenv('APTOS_DB_PASS') ?: '';
+$DB_HOST = sendra_env_required('APTOS_DB_HOST');
+$DB_NAME = sendra_env_required('APTOS_DB_NAME');
+$DB_USER = sendra_env_required('APTOS_DB_USER');
+$DB_PASS = sendra_env('APTOS_DB_PASS');
 
 $aptosLabs = new AptosLabsClient();
 $noditIndexer = new NoditIndexerDepositService();
