@@ -80,3 +80,15 @@ Thumbs.db
 coverage/
 clover.xml
 config/firebase-service-account.json
+
+# Runtime / PII / build artifacts (never publish)
+var/exports/
+var/sendra_buy_opening/
+var/sendra_centiiv_pending_orders/
+var/sendra_intermediary_disburse/
+var/**/*.lock
+var/**/*.csv
+var/**/*.zip
+aptos-service/dist/
+**/aptos-service/dist/
+hyperliquid-smart-money-trader/
