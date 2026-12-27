@@ -69,8 +69,7 @@ final class ReceiveStep extends AbstractStep
                 StellarReceive::sendCopyableDeposit(
                     $ctx->whatsapp(),
                     $ctx->from,
-                    $memo,
-                    StellarAddress::activeFromUser($ctx->user)
+                    $memo
                 );
             }
         }

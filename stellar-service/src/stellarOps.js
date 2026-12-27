@@ -4,6 +4,9 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   Address,
+  Asset,
+  BASE_FEE,
+  Horizon,
   Keypair,
   Networks,
   Memo,
@@ -179,7 +182,7 @@ function flattenSimpleAccountSignature(addrAuth) {
   addrAuth.signature(xdr.ScVal.scvBytes(sigBytes));
 }
 
-async function authorizeSimpleAccount(entry, signer, validUntil, networkPassphrase) {
+export async function authorizeSimpleAccount(entry, signer, validUntil, networkPassphrase) {
   const signed = await authorizeEntry(entry, signer, validUntil, networkPassphrase);
   const addrAuth = addressCredentialsBody(signed);
   if (addrAuth) {
@@ -287,7 +290,7 @@ export function usdcIssuer() {
   );
 }
 
-export function amountToStroops(amount) {
+export function amountToStroops(amount, { allowZero = false } = {}) {
   const s = String(amount).trim().replace(/,/g, '');
   if (!/^\d+(\.\d+)?$/.test(s)) {
     throw new Error('amount must be a positive number');
@@ -298,7 +301,7 @@ export function amountToStroops(amount) {
     throw new Error('amount has more than 7 decimal places');
   }
   const stroops = BigInt(whole) * 10_000_000n + BigInt((frac + '0000000').slice(0, 7));
-  if (stroops <= 0n) {
+  if (stroops < 0n || (!allowZero && stroops === 0n)) {
     throw new Error('amount must be a positive number');
   }
   return stroops;
@@ -330,7 +333,7 @@ export async function classicTrustlineStroops(account, currency) {
   const body = await res.json();
   for (const b of body.balances || []) {
     if (b.asset_code === (code === 'USDT0' ? 'USDT0' : 'USDC') && b.asset_issuer === issuer) {
-      return amountToStroops(b.balance);
+      return amountToStroops(b.balance, { allowZero: true });
     }
   }
   return 0n;
@@ -432,6 +435,68 @@ export async function poolTransferToC({ destC, amount, currency }) {
   );
 
   return { tx_hash: hash, explorer_url: explorerTx(hash) };
+}
+
+function classicAsset(currency) {
+  const c = String(currency || 'USDC').toUpperCase();
+  if (c === 'USDT' || c === 'USDT0') {
+    return new Asset('USDT0', usdtIssuer());
+  }
+  return new Asset('USDC', usdcIssuer());
+}
+
+/**
+ * Classic payment from operator G (trustline) → destination G, with optional memo.
+ * Used as hop-2 after a passkey C → G SAC transfer (Soroban cannot carry memos).
+ */
+export async function classicPoolPayment({ dest, amount, currency, memoType, memo }) {
+  const opKp = operatorKeypair();
+  const fromG = opKp.publicKey();
+  const destG = String(dest || '').trim();
+  if (!destG.startsWith('G')) {
+    throw new Error('classicPoolPayment destination must be a classic G address');
+  }
+  const stroops = amountToStroops(amount);
+  const amountDec = stroopsToDecimal(stroops);
+
+  // SAC credit to G can lag a beat behind passkey confirm; retry balance briefly.
+  let available = 0n;
+  for (let i = 0; i < 8; i++) {
+    available = await classicTrustlineStroops(fromG, currency);
+    if (available >= stroops) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (available < stroops) {
+    throw new Error(
+      `pool G has ${stroopsToDecimal(available)} classic ${String(currency || 'USDC').toUpperCase()} ` +
+        `(need ${amountDec}) before memo forward`,
+    );
+  }
+
+  const memoObj = stellarMemoFromSpec(memo ? { type: memoType || 'text', value: memo } : null);
+  const horizon = new Horizon.Server(horizonUrl());
+  const account = await horizon.loadAccount(fromG);
+  let builder = new TransactionBuilder(account, {
+    fee: String(BASE_FEE),
+    networkPassphrase: passphrase(),
+  }).addOperation(
+    Operation.payment({
+      destination: destG,
+      asset: classicAsset(currency),
+      amount: amountDec,
+    }),
+  );
+  if (memoObj) {
+    builder = builder.addMemo(memoObj);
+  }
+  const tx = builder.setTimeout(60).build();
+  tx.sign(opKp);
+  const result = await horizon.submitTransaction(tx);
+  const hash = result.hash || result.id;
+  if (!hash) {
+    throw new Error('classic payment submitted but no hash returned');
+  }
+  return { tx_hash: hash, explorer_url: explorerTx(hash), memo_attached: Boolean(memoObj) };
 }
 
 export async function gaslessTransfer({ cAddress, userSecret, dest, amount, currency, memoType, memo }) {

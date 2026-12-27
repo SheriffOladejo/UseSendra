@@ -37,8 +37,9 @@ final class PromptStep extends AbstractStep
         $userTier = $kyc->getUserTier($ctx->user);
 
         if ($userTier >= $requiredTier) {
-            if ($requested > 0 && !$kyc->canTransactNgn($ctx->user, $requested)) {
-                $needed = $kyc->requiredTierForAmount($requested);
+            $spent = $kyc->dailyNgnVolume($ctx->db(), $ctx->from);
+            if ($requested > 0 && !$kyc->canTransactNgn($ctx->user, $requested, $spent)) {
+                $needed = $kyc->requiredTierForAmount($spent + $requested);
                 $this->reply(
                     $ctx,
                     'Your *' . $kyc->tierLabel($requiredTier) . '* is approved. '

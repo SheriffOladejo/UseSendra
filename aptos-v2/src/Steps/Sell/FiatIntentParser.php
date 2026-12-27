@@ -31,7 +31,7 @@ final class FiatIntentParser
      */
     public static function parse(string $message): ?array
     {
-        $message = trim($message);
+        $message = self::stripCopyPasteMarks(trim($message));
 
         // Crypto → bank: send 5 usdc to zar|kes|ghs 1234567890 Absa
         if (preg_match(
@@ -133,7 +133,7 @@ final class FiatIntentParser
         }
 
         if (!preg_match(
-            '/^(?:send|pay)\s+([\d,\s]+(?:\.\d+)?)\s*(naira|ngn|cfa|xof|ghs|cedi|cedis|kes|xaf|tzs|egp)\s+(?:to\s+)?(\+?\d{7,15})(?:\s+(.+))?$/iu',
+            '/^(?:send|pay)\s+([\d,\s]+(?:\.\d+)?)\s*(naira|ngn|cfa|xof|ghs|cedi|cedis|kes|xaf|tzs|tsh|egp)\s+(?:to\s+)?(\+?\d{7,15})(?:\s+(.+))?$/iu',
             $message,
             $m
         )) {
@@ -203,6 +203,14 @@ final class FiatIntentParser
             }
         }
 
+        if ($fiat === 'NGN') {
+            $ceiled = \App\Services\Agent\AgentNairaAmount::ceilNgn($rawAmt);
+            if ($ceiled === null) {
+                return null;
+            }
+            $amt = (float) $ceiled;
+        }
+
         return [
             'amount' => $amt,
             'fiat' => $fiat,
@@ -268,11 +276,26 @@ final class FiatIntentParser
             'ghs', 'cedi', 'cedis' => 'GHS',
             'kes' => 'KES',
             'xaf' => 'XAF',
-            'tzs' => 'TZS',
+            'tzs', 'tsh' => 'TZS',
             'egp' => 'EGP',
             'zar', 'rand', 'rands' => 'ZAR',
             default => 'NGN',
         };
+    }
+
+    /**
+     * WhatsApp / iOS copy-paste often prefixes MSISDNs with bidi marks (U+202A etc.).
+     * Those break `to <digits>` MoMo matching and fall through to crypto chain pick.
+     */
+    private static function stripCopyPasteMarks(string $message): string
+    {
+        $clean = preg_replace(
+            '/[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}\x{2066}-\x{2069}\x{FEFF}\x{00A0}]/u',
+            '',
+            $message
+        );
+
+        return is_string($clean) ? trim($clean) : trim($message);
     }
 
     private static function looksLikeMomoNetwork(string $guess): bool

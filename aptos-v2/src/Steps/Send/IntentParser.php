@@ -19,6 +19,8 @@ final class IntentParser
      */
     public static function isCryptoSendIntent(string $messageLower): bool
     {
+        $messageLower = self::stripCopyPasteMarks($messageLower);
+
         if ($messageLower === 'send' || $messageLower === '/send') {
             return true;
         }
@@ -27,8 +29,8 @@ final class IntentParser
             return false;
         }
 
-        // Fiat / XOF MoMo cash-outs are handled by sell:naira (incl. send 5 usdc to 228…).
-        if (preg_match('/\b(naira|ngn|xof|cfa|kes)\b/i', $messageLower)) {
+        // Fiat / MoMo cash-outs are handled by sell:naira (incl. send 5 usdc to 255…).
+        if (preg_match('/\b(naira|ngn|xof|cfa|kes|ghs|tzs|tsh|egp)\b/i', $messageLower)) {
             return false;
         }
         if (\AptosV2\Steps\Sell\FiatIntentParser::parse($messageLower) !== null) {
@@ -43,7 +45,8 @@ final class IntentParser
      */
     public static function parse(string $message): ?array
     {
-        if (!preg_match('/^send\s+([\d.]+)\s+([a-zA-Z0-9]+)\s+to\s+(.+)$/i', trim($message), $matches)) {
+        $message = self::stripCopyPasteMarks(trim($message));
+        if (!preg_match('/^send\s+([\d.]+)\s+([a-zA-Z0-9]+)\s+to\s+(.+)$/i', $message, $matches)) {
             return null;
         }
 
@@ -81,5 +84,17 @@ final class IntentParser
         }
 
         return $out;
+    }
+
+    /** Strip WhatsApp/iOS bidi + zero-width marks that break phone matching. */
+    private static function stripCopyPasteMarks(string $message): string
+    {
+        $clean = preg_replace(
+            '/[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}\x{2066}-\x{2069}\x{FEFF}\x{00A0}]/u',
+            '',
+            $message
+        );
+
+        return is_string($clean) ? trim($clean) : trim($message);
     }
 }

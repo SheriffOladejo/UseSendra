@@ -364,7 +364,14 @@ $pageConfig = [
         .btn:disabled { opacity:.55; cursor:not-allowed; }
         .btn.wa { background:var(--accent); }
         .err { color:var(--danger); display:none; margin-top:12px; white-space:pre-wrap; }
-        .status { color:var(--muted); font-size:.95rem; margin-top:10px; min-height:1.2em; }
+        .status-wrap { margin:10px 0 0; }
+        .status-wrap[hidden] { display:none !important; }
+        .progress { height:6px; background:#e8eef0; border-radius:999px; overflow:hidden; margin:0 0 10px; }
+        .progress-bar { height:100%; width:42%; background:linear-gradient(90deg,var(--brand),var(--accent)); border-radius:999px; transition:width .35s ease; }
+        .progress.indeterminate .progress-bar { width:42%; transition:none; animation:sendra-progress-slide 1.15s ease-in-out infinite; }
+        .progress.done .progress-bar { width:100%; animation:none; }
+        @keyframes sendra-progress-slide { 0% { transform:translateX(-120%); } 100% { transform:translateX(260%); } }
+        .status { color:var(--muted); font-size:.95rem; line-height:1.5; margin:0; min-height:1.2em; }
     </style>
 </head>
 <body>
@@ -375,8 +382,12 @@ $pageConfig = [
         <p>This link is invalid or expired.</p>
         <a class="btn wa show" href="<?= h($waUrl) ?>">Back to WhatsApp</a>
     <?php else: ?>
-        <p id="hint">Opening your device authenticator…</p>
-        <div class="status" id="status"></div>
+        <div class="status-wrap" id="status-wrap">
+          <div class="progress indeterminate" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Authentication progress">
+            <div class="progress-bar" id="progress-bar"></div>
+          </div>
+          <p class="status" id="hint" aria-live="polite">Opening your device authenticator…</p>
+        </div>
         <div class="err" id="err"></div>
     <?php endif; ?>
 </div>
@@ -386,12 +397,40 @@ import '/arc-passkey/confirm.js?v=<?= (int) (@filemtime(__DIR__ . '/../public/ar
 
 const page = <?= json_encode($pageConfig, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
 const hint = document.getElementById('hint');
-const statusEl = document.getElementById('status');
+const statusWrap = document.getElementById('status-wrap');
+const progressEl = document.getElementById('progress');
+const progressBar = document.getElementById('progress-bar');
 const errEl = document.getElementById('err');
 let ctx = null;
 let busy = false;
 
-function setStatus(m) { statusEl.textContent = m || ''; }
+function setStatus(m, { showBar = true } = {}) {
+  const msg = m || '';
+  if (hint) hint.textContent = msg;
+  if (!msg) {
+    if (statusWrap) statusWrap.hidden = true;
+    return;
+  }
+  if (statusWrap) statusWrap.hidden = false;
+  if (!progressEl || !progressBar) return;
+  if (!showBar) {
+    progressEl.style.display = 'none';
+    return;
+  }
+  progressEl.style.display = '';
+  if (/done|already confirmed/i.test(msg)) {
+    progressEl.classList.remove('indeterminate');
+    progressEl.classList.add('done');
+    progressBar.style.width = '100%';
+  } else if (/finishing/i.test(msg)) {
+    progressEl.classList.remove('indeterminate', 'done');
+    progressBar.style.width = '75%';
+  } else {
+    progressEl.classList.add('indeterminate');
+    progressEl.classList.remove('done');
+    progressBar.style.width = '42%';
+  }
+}
 function setErr(m) { errEl.style.display = m ? 'block' : 'none'; errEl.textContent = m || ''; }
 function goWhatsApp(url) {
   const dest = url || page.whatsappUrl;
@@ -413,6 +452,7 @@ async function authenticate() {
   if (busy) return;
   busy = true;
   setErr('');
+  setStatus('Opening your device authenticator…');
   try {
     if (!ctx) ctx = await loadContext();
     if (ctx.already_done) {
@@ -420,8 +460,7 @@ async function authenticate() {
       goWhatsApp(page.whatsappUrl);
       return;
     }
-    if (hint) hint.textContent = 'Confirm on your device…';
-    setStatus('');
+    setStatus('Confirm on your device…');
     const signed = await window.SendraArcPasskeyConfirm.signArcUsdcTransfer(ctx);
     setStatus('Finishing…');
     const res = await fetch(page.apiUrl, {
@@ -441,8 +480,7 @@ async function authenticate() {
   } catch (e) {
     console.error(e);
     busy = false;
-    setStatus('');
-    if (hint) hint.textContent = 'Authentication failed.';
+    setStatus('Authentication failed.', { showBar: false });
     setErr(e?.message || String(e) || 'Could not authenticate with passkey.');
   }
 }

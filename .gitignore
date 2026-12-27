@@ -92,3 +92,23 @@ var/**/*.zip
 aptos-service/dist/
 **/aptos-service/dist/
 hyperliquid-smart-money-trader/
+
+# Extra safety for public sync (never publish)
+**/.env
+**/.env.*
+**/.env.operator
+vendor/
+**/vendor/
+*.sql
+!docs/**/*.sql
+var/receipt_verify/
+var/kyc-sow/
+var/pin-reset-faces/
+**/.operator-hot-wallet.json
+**/.user-c-test-mainnet.json
+**/.user-*-test-*.json
+**/.stellar/
+**/firebase-service-account.json
+**/service-account*.json
+**/credentials.json
+**/.operator-hot-wallet.json

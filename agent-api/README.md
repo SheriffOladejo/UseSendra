@@ -1,6 +1,8 @@
 # Sendra Agent Intent API — developer guide
 
-Integrate AI agents that **propose** Stellar USDC/USDT payments. Owners **approve** with a passkey (WhatsApp), or — for hackathon autonomous demos — a server-held demo key that stands in for future **TEE** agent wallets.
+Integrate AI agents that **propose** USDC/USDT payments. Owners **approve** with a passkey (WhatsApp), or enable **autonomous** mode so a per-agent wallet pays within owner-set limits and approved merchants. Claude and other LLMs can connect over MCP.
+
+Humans already hold unified passkeys on **Arc** (Circle Modular), **Stellar**, and Aptos. Agent Tier 0 settles on **Stellar**; Arc agent spends are next on the same Intent API.
 
 Architecture & product thesis: [`../docs/sendra-agentic-payments.md`](../docs/sendra-agentic-payments.md)
 
@@ -9,9 +11,11 @@ Architecture & product thesis: [`../docs/sendra-agentic-payments.md`](../docs/se
 | | |
 |---|---|
 | **API (canonical)** | `https://api.usesendra.com/v1` |
+| **MCP** | `https://agents.usesendra.com/mcp` |
 | Docs / hub | `https://agents.usesendra.com/docs/` |
 | Demo UI | `https://agents.usesendra.com/demo/web2-to-web3/` |
 | x402 article | `https://agents.usesendra.com/api/demo/article` |
+| Owner dashboard | WhatsApp: type `agents` |
 
 Legacy mirrors (same backends): `https://usesendra.com/agent/api/v1`, `https://agents.usesendra.com/v1` (redirects).
 
@@ -22,10 +26,14 @@ Legacy mirrors (same backends): `https://usesendra.com/agent/api/v1`, `https://a
 ### 1. Owner prerequisites (passkey mode)
 
 1. User has a Sendra WhatsApp account.
-2. User completed unified passkey setup (Stellar preferred wallet = passkey).
+2. User completed unified passkey setup (Arc + Stellar + Aptos; for agent Tier 0 set Stellar preferred wallet = passkey).
 3. Stellar passkey address is funded with USDC (or USDT for `send`).
 
-### 2. Create an agent (admin)
+### 2. Create an agent
+
+**Owner (preferred):** WhatsApp `create agent Claude` or the dashboard. Face ID reveals the key once.
+
+**Admin / ops:**
 
 ```bash
 curl -sS -X POST https://api.usesendra.com/v1/agents \
@@ -57,6 +65,8 @@ curl -sS -X POST "https://api.usesendra.com/v1/agents/$AGENT_ID/revoke" \
   -H "X-Agents-Admin-Secret: $SENDRA_AGENTS_ADMIN_SECRET"
 ```
 
+Rotate key is an owner dashboard action. It replaces the API key on the **same** agent and keeps the wallet, limits, and merchants. Revoke disables that agent.
+
 ### 3. Authenticate as the agent
 
 All agent routes:
@@ -74,13 +84,18 @@ Optional idempotency: header `Idempotency-Key: <string>` or body field `idempote
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `POST` | `/agents` | Admin | Create agent API key for a user phone (`X-Agents-Admin-Secret`) |
-| `POST` | `/agents/{agent_id}/revoke` | Admin | Revoke key (`X-Agents-Admin-Secret`) |
-| `GET` | `/me` | Agent | Agent metadata |
-| `GET` | `/balances` | Agent | Owner wallet balances (Aptos / Stellar / Arc) |
-| `GET` | `/addresses` | Agent | Owner receive addresses |
-| `POST` | `/intents/send` | Agent | Propose Stellar USDC/USDT send |
-| `POST` | `/intents/x402` | Agent | Pay an x402 quote (Stellar USDC) |
+| `POST` | `/agents` | Admin | Create agent API key (`X-Agents-Admin-Secret`); optional limits + `merchants[]` |
+| `POST` | `/agents/{agent_id}/revoke` | Admin | Revoke key |
+| `PATCH` | `/agents/{agent_id}/policy` | Admin | Update limits, pause, autonomous |
+| `PUT`/`DELETE` | `/agents/{agent_id}/merchants` | Admin | Add / remove approved merchant |
+| `GET` | `/me` | Agent | Metadata, policy, remaining daily budget, agent wallet |
+| `GET` | `/balances` | Agent | Owner balances + `agent_wallet` |
+| `GET` | `/addresses` | Agent | Owner addresses + agent wallet |
+| `GET` | `/merchants` | Agent | Approved merchant allowlist |
+| `GET` | `/x402?url=` | Agent | Fetch a public https 402 quote without paying |
+| `POST` | `/intents/send` | Agent | Propose USDC/USDT send (Tier 0: Stellar; Arc next). Amounts keep up to 7 decimals |
+| `POST` | `/intents/naira` | Agent | Propose a Nigerian naira bank payout. Always passkey. Kobo is rounded up to the next whole naira |
+| `POST` | `/intents/x402` | Agent | Pay an x402 resource. Pass `url` for Stellar v2 sites; Sendra signs and retries with `PAYMENT-SIGNATURE`. Sendra demo still accepts amount + `pay_to` |
 | `GET` | `/intents/{id}` | Agent | Poll intent status |
 | `POST` | `/intents/{id}/cancel` | Agent | Cancel pending / awaiting approval |
 | `POST` | `/intents/{id}/notify` | Agent | Re-ping owner after they open WhatsApp |
@@ -101,13 +116,13 @@ Paths above are relative to `/v1`.
 **Requirement:** owner `preferred_stellar_wallet=passkey`.  
 **Keys:** never exposed to the agent.
 
-### `mode: "autonomous"` (hackathon demo → TEE)
+### `mode: "autonomous"` (owner-funded agent wallet → TEE)
 
-1. Agent must be created with `allow_autonomous: true`.
-2. Sendra’s wallet host must have the **demo autonomous signer** configured by ops (server-side only — never shipped to integrators or published in client docs).
-3. Intent signs immediately from that **Sendra-operated demo wallet** — no WhatsApp round-trip.
+1. Owner enables autonomous on the dashboard (Face ID) or admin creates the agent with `allow_autonomous: true`.
+2. Sendra provisions a **per-agent custodial Stellar C**. Owner funds it from the passkey wallet.
+3. Intent signs immediately from **that agent wallet** — no WhatsApp round-trip — still inside limits and the merchant allowlist.
 
-This is **not** the owner’s passkey wallet. It models a future **per-agent custodial OZ / TEE-sealed** wallet with the same API surface (`mode=autonomous`). Integrators only set `"mode":"autonomous"`; they never hold signing keys.
+This is **not** the owner’s passkey wallet. It models a future **TEE-sealed** agent wallet with the same API surface. Integrators only set `"mode":"autonomous"`; they never hold signing keys.
 
 ---
 
@@ -174,12 +189,41 @@ curl -sS -X POST "https://api.usesendra.com/v1/intents/$ID/cancel" \
 |---|---|---|
 | `amount` | yes | Positive decimal string/number |
 | `currency` | no | `USDC` (default) or `USDT` |
-| `chain` | no | Tier 0: `stellar` only |
+| `chain` | no | Tier 0: `stellar` only (Arc agent settlement planned on same field) |
 | `recipient` | yes | Stellar `G…` / `C…` (or resolvable form supported by Sendra) |
 | `purpose` | yes | Shown to the owner (max 512 chars) |
 | `mode` | no | `passkey` (default) or `autonomous` |
 | `memo` | no | Stellar memo object if needed |
 | `idempotency_key` | no | Also accepted via `Idempotency-Key` header |
+
+### Request fields (`/intents/naira`)
+
+| Field | Required | Notes |
+|---|---|---|
+| `amount` | yes | Naira amount. Any decimal is rounded **up** to a whole naira (`15115.43` → `15116`) |
+| `account` | yes | 10-digit Nigerian account number |
+| `bank` | yes | Bank name, e.g. `OPay`, `GTBank`, `Paystack-Titan` |
+| `purpose` | yes | Shown to the owner |
+| `currency` | no | Owner Stellar funding asset: `USDC` (default) or `USDT` |
+| `merchant_url` | no | https checkout URL. When the allowlist is on, the host must be an approved domain |
+| `mode` | no | `passkey` only. The owner authorizes on WhatsApp |
+| `idempotency_key` | no | Also accepted via `Idempotency-Key` header |
+
+```bash
+curl -sS -X POST https://api.usesendra.com/v1/intents/naira \
+  -H "Authorization: Bearer $AGENT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: chowdeck-15116" \
+  -d '{
+    "amount": "15115.43",
+    "account": "0123456789",
+    "bank": "Paystack-Titan",
+    "purpose": "Chowdeck checkout",
+    "merchant_url": "https://chowdeck.com/store/checkout"
+  }'
+```
+
+Sendra verifies the account, quotes the Stellar debit, then asks the owner to approve `send 15116 naira to …`.
 
 ---
 
@@ -236,15 +280,42 @@ Returns `completed` or `failed` in one round-trip (no owner CTA).
 
 ## x402 payments
 
+Owners can paste an https x402 URL in WhatsApp (`https://…`, `pay https://…`, or `agent Claude https://…`). Manual pastes always require passkey approval, even when that agent has autonomous on. After Face ID, the confirm page shows the unlocked JSON or HTML.
+
+Sendra can pay two kinds of Stellar 402s:
+
+1. **Sendra demo (v1)** — transfer USDC to `payTo`, then unlock with `intent_id`.
+2. **Public Stellar x402 v2** (for example `https://stellar.org/x402-demo/api/protected/mainnet`) — fetch the quote, sign a Soroban `transfer` auth entry, retry with `PAYMENT-SIGNATURE`. The merchant facilitator settles. A plain transfer does **not** unlock these pages.
+
+Approved merchants may be a Stellar wallet or an https domain. For every x402 payment Sendra fetches the live URL, verifies TLS for that host, and checks the allowlist against `payTo` or the live host. stellar.org currently uses one constant merchant address: `GCGUB2W3C53ACYA5GQD5JDLVGRUNYXHWXU3K4OCEWM6B6OGEDGFY5SAR`. You can approve that `payTo`, or approve `stellar.org`. If a site mints a new wallet on each quote, approve the domain and pass the https `url`.
+
 ### Discover the quote
 
 ```bash
 curl -i https://agents.usesendra.com/api/demo/article
+
+curl -sS "https://api.usesendra.com/v1/x402?url=https://stellar.org/x402-demo/api/protected/mainnet" \
+  -H "Authorization: Bearer $AGENT_API_KEY"
 ```
 
-Expect **402** with payment details (amount, `pay_to`, resource, network).
+Expect **402** with payment details (amount, `pay_to`, resource, network). Stellar v2 quotes use stroops (`100000` = `0.01` USDC).
 
-### Agent pays
+### Agent pays a public Stellar page
+
+```bash
+curl -sS -X POST https://api.usesendra.com/v1/intents/x402 \
+  -H "Authorization: Bearer $AGENT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://stellar.org/x402-demo/api/protected/mainnet",
+    "mode": "autonomous",
+    "purpose": "Unlock stellar.org x402 demo"
+  }'
+```
+
+Passkey mode asks the owner to Face ID-sign the auth entry. After Face ID, the confirm page stays on Sendra and shows the captured paid JSON or HTML plus the Stellar transaction link. Autonomous mode signs with the agent C wallet. On success the intent `result.body` is the unlocked resource. A later unpaid GET of the merchant URL still returns 402.
+
+### Agent pays the Sendra demo
 
 ```bash
 curl -sS -X POST https://api.usesendra.com/v1/intents/x402 \
@@ -263,7 +334,7 @@ curl -sS -X POST https://api.usesendra.com/v1/intents/x402 \
 
 Aliases: `payTo` ↔ `pay_to`, `url` ↔ `resource`.
 
-After `completed`, unlock:
+After the Sendra demo intent is `completed`, unlock:
 
 ```bash
 curl -sS "https://agents.usesendra.com/api/demo/article?intent_id=$ID"
@@ -378,13 +449,24 @@ export async function waitForIntent(
 
 ## Errors
 
-JSON body: `{ "error": "…" }` with HTTP 4xx/5xx.
+JSON body: `{ "error": "…", "code": "…" }` with HTTP 4xx/5xx. Policy failures include `code`.
 
 Common cases:
 
 - `401` — missing/invalid Bearer key  
-- `400` — validation (`purpose` required, non-stellar chain, owner not on passkey, autonomous not allowed / demo wallet unset, pending tx already open)  
+- `400` — validation, or policy `code`: `limit_exceeded`, `merchant_not_allowed`, `agent_paused`, `insufficient_agent_balance`  
 - `404` — unknown route or intent  
+
+## MCP
+
+```text
+POST https://agents.usesendra.com/mcp
+Authorization: Bearer sak_…
+```
+
+Stdio: `SENDRA_AGENT_API_KEY=sak_… node /var/www/sendra/wallet/agent-mcp/src/stdio.js`
+
+Default `sendra_send` mode is `passkey`. Never ask the owner for a passkey in the LLM chat. Naira payouts use `sendra_send_naira` / `POST /intents/naira` and always wait for owner approval.  
 
 ---
 
@@ -407,6 +489,9 @@ mysql -h "$APTOS_DB_HOST" -u "$APTOS_DB_USER" -p"$APTOS_DB_PASS" "$APTOS_DB_NAME
 
 # WA fee columns / hop support
 mysql … < /var/www/sendra/wallet/migrations/20261126_agent_intent_wa_fees.sql
+
+# Policy, merchants, per-agent wallets, key reveal
+mysql … < /var/www/sendra/wallet/migrations/20261221_agent_policy_dashboard.sql
 ```
 
 Nginx: `api.usesendra.com` → `/v1` (canonical). Docs/demo on `agents.usesendra.com`.  

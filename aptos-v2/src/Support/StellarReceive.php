@@ -59,14 +59,14 @@ final class StellarReceive
     }
 
     /**
-     * Deposit instructions: memo first, shared G next, then optional user C last.
+     * Deposit instructions: memo first, then shared G.
      * Each value is its own bubble so tap-and-hold copies only that value.
+     * User C-address is intentionally omitted to reduce confusion (still used as spend wallet).
      */
     public static function sendCopyableDeposit(
         WhatsAppService $whatsapp,
         string $to,
-        ?string $memo,
-        ?string $userCAddress = null
+        ?string $memo
     ): void {
         $g = self::sharedAddress();
         $memoLine = $memo !== null && $memo !== '' ? $memo : '—';
@@ -84,21 +84,5 @@ final class StellarReceive
             "Send *USDC or USDT* on Stellar to that address *and include the memo*.\n" .
             'Without the memo we cannot credit your wallet. Memo *text* or memo *ID* both work (paste the number).'
         );
-
-        $c = $userCAddress !== null ? trim($userCAddress) : '';
-        if ($c !== '' && StellarAddress::isContract($c)) {
-            usleep(250000);
-            $whatsapp->sendMessage(
-                $to,
-                '➕ *Optional — direct to your Stellar wallet* (no memo needed). Tap and hold to copy:'
-            );
-            usleep(250000);
-            $whatsapp->sendMessage($to, $c);
-            usleep(250000);
-            $whatsapp->sendMessage(
-                $to,
-                'Only use this if the sender can pay a *C…* contract address. Exchanges usually need the shared address + memo above.'
-            );
-        }
     }
 }

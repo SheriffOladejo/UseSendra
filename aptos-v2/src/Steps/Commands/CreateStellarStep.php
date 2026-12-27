@@ -33,16 +33,10 @@ final class CreateStellarStep extends AbstractStep
             $already ? '✅ You already have a Stellar wallet.' : '✅ *Your Stellar wallet is ready!*'
         );
         usleep(250000);
-        $fresh = is_array($ctx->user) ? $ctx->user : [];
-        if (!empty($result['stellar_address'])) {
-            $fresh['stellar_address'] = (string) $result['stellar_address'];
-        }
         StellarReceive::sendCopyableDeposit(
             $ctx->whatsapp(),
             $ctx->from,
-            isset($result['stellar_deposit_memo']) ? (string) $result['stellar_deposit_memo'] : null,
-            \AptosV2\Support\StellarAddress::activeFromUser($fresh)
-                ?? (isset($result['stellar_address']) ? (string) $result['stellar_address'] : null)
+            isset($result['stellar_deposit_memo']) ? (string) $result['stellar_deposit_memo'] : null
         );
         usleep(250000);
         $this->reply($ctx, 'Type *deposit* or *buy* to use it. Sends still leave from your Sendra Stellar wallet.');

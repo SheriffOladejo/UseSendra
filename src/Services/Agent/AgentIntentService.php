@@ -17,10 +17,11 @@ use AptosV2\Support\WalletChoice;
 use PDO;
 
 /**
- * Tier-0 agent intents: send + x402_pay (as a Stellar USDC payment intent).
+ * Tier-0 agent intents: send + x402_pay (as a Stellar USDC payment intent)
+ * and naira bank payouts funded from the owner Stellar passkey wallet.
  *
  * mode=passkey  → queue pending_transactions + WhatsApp CTA → owner passkey
- * mode=autonomous → demo wallet only (AGENT_DEMO_STELLAR_* env), server-held encrypted key
+ * mode=autonomous → per-agent custodial C wallet, server-held encrypted key
  *
  * WhatsApp: free session CTA inside the 23h window; outside → utility template (paid)
  * or needs_user_open_chat until the owner messages Sendra and /notify is called.
@@ -28,6 +29,7 @@ use PDO;
 final class AgentIntentService
 {
     private const TTL_SECONDS = 600;
+    private const NAIRA_TTL_SECONDS = 1800;
 
     /** Meta Nigeria utility list rate (USD per delivered template). */
     private const DEFAULT_UTILITY_FEE_USD = 0.0067;
@@ -81,11 +83,88 @@ final class AgentIntentService
             }
         }
 
+        (new AgentPolicyService($this->db))->assertAllowed($agent, $amount, $recipient);
+
         if ($mode === 'passkey') {
             return $this->createPasskeySend($agent, $amount, $currency, $chain, $recipient, $purpose, $idem, $memo, 'send');
         }
 
         return $this->createAutonomousSend($agent, $amount, $currency, $chain, $recipient, $purpose, $idem, $memo, 'send');
+    }
+
+    /**
+     * Naira bank payout. Always passkey: owner approves on WhatsApp, then the
+     * existing Stellar off-ramp pays the verified account.
+     *
+     * @param array{agent_id: string, user_phone: string, allow_autonomous: bool, name?: string} $agent
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>
+     */
+    public function createNaira(array $agent, array $body): array
+    {
+        $parsed = AgentNairaAmount::parse($body['amount'] ?? $body['amount_ngn'] ?? null);
+        if ($parsed === null) {
+            throw new \InvalidArgumentException('amount must be a positive naira number');
+        }
+        $account = trim((string) ($body['account'] ?? $body['account_number'] ?? $body['recipient'] ?? ''));
+        $bank = trim((string) ($body['bank'] ?? $body['bank_name'] ?? ''));
+        $purpose = mb_substr(trim((string) ($body['purpose'] ?? '')), 0, 512);
+        $mode = strtolower(trim((string) ($body['mode'] ?? 'passkey')));
+        $asset = strtoupper(trim((string) ($body['currency'] ?? 'USDC')));
+        $idem = trim((string) ($body['idempotency_key'] ?? ''));
+        $merchantUrl = trim((string) ($body['merchant_url'] ?? $body['url'] ?? $body['checkout_url'] ?? ''));
+
+        if ($account === '') {
+            throw new \InvalidArgumentException('account is required');
+        }
+        if ($bank === '') {
+            throw new \InvalidArgumentException('bank is required');
+        }
+        if ($purpose === '') {
+            throw new \InvalidArgumentException('purpose is required');
+        }
+        if ($mode !== 'passkey') {
+            throw new \InvalidArgumentException('naira payouts require mode=passkey so the owner can authorize');
+        }
+        if (!in_array($asset, ['USDC', 'USDT'], true)) {
+            throw new \InvalidArgumentException('currency must be USDC or USDT');
+        }
+
+        if ($idem !== '') {
+            $existing = $this->findByIdempotency($agent['agent_id'], $idem);
+            if ($existing !== null) {
+                return $this->present($existing);
+            }
+        }
+
+        $phone = $agent['user_phone'];
+        $user = $this->users->findByPhone($phone);
+        if (!is_array($user)) {
+            throw new \InvalidArgumentException('Owner Sendra account not found');
+        }
+        if (!StellarPasskeyUrls::shouldUsePasskeyForStellar($user)) {
+            throw new \InvalidArgumentException(
+                'Owner must use a Stellar passkey wallet (preferred_stellar_wallet=passkey)'
+            );
+        }
+        if (!empty($user['pending_tx_id'])) {
+            throw new \InvalidArgumentException('Owner already has a pending transaction; cancel it first');
+        }
+
+        $quote = (new AgentNairaService($this->db))->quote(
+            $user,
+            $parsed['amount_ngn'],
+            $account,
+            $bank,
+            $asset
+        );
+        (new AgentPolicyService($this->db))->assertNairaAllowed(
+            $agent,
+            $quote['crypto_amount'],
+            $merchantUrl !== '' ? $merchantUrl : null
+        );
+
+        return $this->createPasskeyNaira($agent, $user, $parsed, $quote, $purpose, $idem, $merchantUrl);
     }
 
     /**
@@ -103,10 +182,43 @@ final class AgentIntentService
         $resource = trim((string) ($body['resource'] ?? $body['url'] ?? ''));
         $network = trim((string) ($body['network'] ?? 'stellar'));
         $mode = strtolower(trim((string) ($body['mode'] ?? 'passkey')));
+        $ownerPaste = !empty($body['owner_whatsapp_paste']);
+        if ($ownerPaste) {
+            $mode = 'passkey';
+        }
         $idem = trim((string) ($body['idempotency_key'] ?? ''));
         $purpose = mb_substr(trim((string) ($body['purpose'] ?? '')), 0, 512);
         if ($purpose === '' && $resource !== '') {
             $purpose = 'x402 ' . mb_substr($resource, 0, 480);
+        }
+
+        $quote = null;
+        if ($resource !== '' && preg_match('#^https://#i', $resource)) {
+            $quote = (new AgentX402Client())->fetchQuote($resource);
+            if (($quote['kind'] ?? '') === 'already_unlocked') {
+                return [
+                    'id' => null,
+                    'type' => 'x402_pay',
+                    'status' => 'completed',
+                    'resource' => $resource,
+                    'result' => [
+                        'already_unlocked' => true,
+                        'body' => $quote['body'] ?? '',
+                    ],
+                ];
+            }
+            if (($quote['kind'] ?? '') === 'stellar_v2') {
+                return $this->createStellarX402($agent, $body, $quote, $mode, $idem, $purpose);
+            }
+            if ($amount === null && isset($quote['amount'])) {
+                $amount = self::normalizeAmount($quote['amount']);
+            }
+            if ($payTo === '' && !empty($quote['pay_to'])) {
+                $payTo = (string) $quote['pay_to'];
+            }
+            if ($network === 'stellar' && !empty($quote['network'])) {
+                $network = (string) $quote['network'];
+            }
         }
 
         if ($amount === null) {
@@ -133,10 +245,21 @@ final class AgentIntentService
             }
         }
 
+        (new AgentPolicyService($this->db))->assertAllowed(
+            $agent,
+            $amount,
+            $recipient,
+            $ownerPaste,
+            $resource !== '' ? $resource : null
+        );
+
         $extra = [
+            'owner_whatsapp_paste' => $ownerPaste,
             'x402' => [
                 'resource' => $resource !== '' ? $resource : null,
+                'host' => is_array($quote) ? ($quote['host'] ?? null) : null,
                 'network' => $network,
+                'kind' => is_array($quote) ? ($quote['kind'] ?? 'legacy') : 'legacy',
                 'raw' => self::safePayloadSlice($body),
             ],
         ];
@@ -168,6 +291,113 @@ final class AgentIntentService
             'x402_pay',
             $extra
         );
+    }
+
+    /**
+     * Fetch a public x402 quote without paying.
+     *
+     * @return array<string, mixed>
+     */
+    public function quoteX402(string $url): array
+    {
+        return (new AgentX402Client())->fetchQuote($url);
+    }
+
+    /**
+     * Stellar x402 v2 exact: sign auth entries, retry with PAYMENT-SIGNATURE.
+     * Facilitator settles; Sendra does not submit a separate transfer.
+     *
+     * @param array{agent_id: string, user_phone: string, allow_autonomous: bool, name?: string} $agent
+     * @param array<string, mixed> $body
+     * @param array<string, mixed> $quote
+     * @return array<string, mixed>
+     */
+    private function createStellarX402(
+        array $agent,
+        array $body,
+        array $quote,
+        string $mode,
+        string $idem,
+        string $purpose
+    ): array {
+        $amount = self::normalizeAmount($quote['amount'] ?? null);
+        $payTo = trim((string) ($quote['pay_to'] ?? ''));
+        $resource = trim((string) ($quote['resource'] ?? $body['resource'] ?? $body['url'] ?? ''));
+        if ($amount === null || $payTo === '' || $resource === '') {
+            throw new \InvalidArgumentException('Stellar x402 quote is incomplete');
+        }
+        if (!empty($body['owner_whatsapp_paste'])) {
+            $mode = 'passkey';
+        }
+        if (!in_array($mode, ['passkey', 'autonomous'], true)) {
+            throw new \InvalidArgumentException('mode must be passkey or autonomous');
+        }
+        if ($purpose === '') {
+            $purpose = 'x402 ' . mb_substr($resource, 0, 480);
+        }
+        if (!empty($body['amount'])) {
+            $asked = self::normalizeAmount($body['amount']);
+            if ($asked !== null && !AgentAmount::equals($asked, $amount)) {
+                throw new \InvalidArgumentException('amount does not match the live x402 quote');
+            }
+        }
+        if (!empty($body['pay_to']) || !empty($body['payTo'])) {
+            $askedPay = $this->resolveRecipient((string) ($body['pay_to'] ?? $body['payTo']), 'stellar');
+            if (strcasecmp($askedPay, $payTo) !== 0) {
+                throw new \InvalidArgumentException('pay_to does not match the live x402 quote');
+            }
+        }
+
+        $recipient = $this->resolveRecipient($payTo, 'stellar');
+        if ($idem !== '') {
+            $existing = $this->findByIdempotency($agent['agent_id'], $idem);
+            if ($existing !== null) {
+                return $this->present($existing);
+            }
+        }
+
+        (new AgentPolicyService($this->db))->assertAllowed(
+            $agent,
+            $amount,
+            $recipient,
+            !empty($body['owner_whatsapp_paste']),
+            $resource
+        );
+
+        $extra = [
+            'x402_client' => true,
+            'owner_whatsapp_paste' => !empty($body['owner_whatsapp_paste']),
+            'x402' => [
+                'kind' => 'stellar_v2',
+                'resource' => $resource,
+                'host' => $quote['host'] ?? AgentMerchantDomain::hostFromHttpsUrl($resource),
+                'network' => $quote['network'] ?? 'stellar:pubnet',
+                'asset' => $quote['asset'] ?? null,
+                'pay_to' => $payTo,
+                'amount' => $amount,
+                'amount_stroops' => $quote['amount_stroops'] ?? AgentAmount::toStroops($amount),
+                'maxTimeoutSeconds' => (int) ($quote['maxTimeoutSeconds'] ?? 60),
+                'accepted' => $quote['accepted'] ?? null,
+                'resource_obj' => $quote['resource_obj'] ?? ['url' => $resource],
+            ],
+        ];
+
+        if ($mode === 'passkey') {
+            return $this->createPasskeySend(
+                $agent,
+                $amount,
+                'USDC',
+                'stellar',
+                $recipient,
+                $purpose,
+                $idem,
+                null,
+                'x402_pay',
+                $extra
+            );
+        }
+
+        return $this->createAutonomousX402($agent, $amount, $recipient, $purpose, $idem, $extra);
     }
 
     /**
@@ -309,7 +539,9 @@ final class AgentIntentService
             : substr($agent['agent_id'], 0, 8);
 
         $feeRouter = new AgentWaFeeRouter($this->db, $this->pendingTx, $this->stellar);
-        $feeAmount = $feeRouter->billableFeeUsd($phone);
+        $x402Client = !empty($extraPayload['x402_client']);
+        // x402 v2 pays payTo from the owner C via signed auth. A fee-hop transfer would not unlock the resource.
+        $feeAmount = $x402Client ? 0.0 : $feeRouter->billableFeeUsd($phone);
         $netAmount = $amount;
         $grossAmount = $amount;
         $pendingRecipient = $recipient;
@@ -321,13 +553,13 @@ final class AgentIntentService
                     'WhatsApp fee is due but Sendra Stellar fee wallet (voucher escrow) is not configured'
                 );
             }
-            $grossAmount = number_format((float) $amount + $feeAmount, 2, '.', '');
+            $grossAmount = AgentAmount::add($amount, AgentAmount::display($feeAmount));
             $pendingRecipient = StellarAddress::normalize(AgentWaFeeRouter::escrowAddress());
             $feeHopMeta = [
                 AgentWaFeeRouter::META_FLAG => true,
                 'final_destination' => $finalDestination,
                 'net_amount' => $netAmount,
-                'fee_amount' => number_format($feeAmount, 2, '.', ''),
+                'fee_amount' => AgentAmount::display($feeAmount),
                 'fee_wallet' => $pendingRecipient,
                 'fee_reserved' => true,
             ];
@@ -355,9 +587,11 @@ final class AgentIntentService
                 'purpose' => $purpose,
                 'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
                 'stellar_memo' => $memo,
-                'summary' => $feeAmount > 0
+                'summary' => $x402Client
+                    ? "Agent {$agentLabel}: pay {$netAmount} {$currency} x402 to {$shortFinal} — {$purpose}"
+                    : ($feeAmount > 0
                     ? "Agent {$agentLabel}: send {$netAmount} {$currency} to {$shortFinal} + {$feeAmount} WA fee via Sendra router — {$purpose}"
-                    : "Agent {$agentLabel}: send {$netAmount} {$currency} on Stellar to {$shortFinal} — {$purpose}",
+                    : "Agent {$agentLabel}: send {$netAmount} {$currency} on Stellar to {$shortFinal} — {$purpose}"),
             ] + $feeHopMeta + $extraPayload, JSON_UNESCAPED_UNICODE),
             'expires_at' => $expiresAtSql,
         ]);
@@ -377,14 +611,28 @@ final class AgentIntentService
         } else {
             $feeBlock = "To: `{$shortPending}`\n";
         }
-        $bodyText =
-            "🤖 *Agent payment request*\n\n" .
-            "Agent: *{$agentLabel}*\n" .
-            "Purpose: {$purpose}\n\n" .
-            "Send: *{$netAmount} {$currency}* on Stellar\n" .
-            $feeBlock .
-            $memoLine .
-            "\nApprove with your passkey, or type *cancel*.";
+        $ownerPaste = !empty($extraPayload['owner_whatsapp_paste']);
+        $x402Host = trim((string) ($extraPayload['x402']['host'] ?? ''));
+        $domainLine = $x402Host !== '' ? "Domain: *{$x402Host}*\n" : '';
+        $bodyText = $x402Client
+            ? (
+                ($ownerPaste ? "🔗 *Unlock this x402 page*\n\n" : "🤖 *Agent x402 payment*\n\n") .
+                "Agent: *{$agentLabel}*\n" .
+                "Purpose: {$purpose}\n\n" .
+                $domainLine .
+                "Pay: *{$netAmount} {$currency}* on Stellar\n" .
+                "To: `{$shortPending}`\n\n" .
+                "Approve with your passkey to unlock the page, or type *cancel*."
+            )
+            : (
+                "🤖 *Agent payment request*\n\n" .
+                "Agent: *{$agentLabel}*\n" .
+                "Purpose: {$purpose}\n\n" .
+                "Send: *{$netAmount} {$currency}* on Stellar\n" .
+                $feeBlock .
+                $memoLine .
+                "\nApprove with your passkey, or type *cancel*."
+            );
 
         $notify = $this->notifyOwnerPasskeyApproval($phone, $bodyText, $confirmUrl, $amount, $currency, $purpose);
 
@@ -415,11 +663,168 @@ final class AgentIntentService
                 'fee_hop' => $feeAmount > 0 ? [
                     'gross_amount' => $grossAmount,
                     'net_amount' => $netAmount,
-                    'fee_amount' => number_format($feeAmount, 2, '.', ''),
+                    'fee_amount' => AgentAmount::display($feeAmount),
                     'fee_wallet' => $pendingRecipient,
                     'final_destination' => $finalDestination,
                 ] : null,
             ] + $extraPayload, JSON_UNESCAPED_UNICODE),
+            'expires_at' => $expiresAtSql,
+        ]);
+
+        if ($notify['wa_fee_usd'] > 0) {
+            $this->accrueOwnerWaFee($phone, $notify['wa_fee_usd']);
+        }
+
+        $row = $this->findOwned($agent['agent_id'], $intentId);
+
+        return $this->present($row ?? ['id' => $intentId, 'status' => $status]);
+    }
+
+    /**
+     * @param array{agent_id: string, user_phone: string, name?: string} $agent
+     * @param array<string, mixed> $user
+     * @param array{requested: string, amount_ngn: string, rounded_up: bool} $parsed
+     * @param array<string, mixed> $quote
+     * @return array<string, mixed>
+     */
+    private function createPasskeyNaira(
+        array $agent,
+        array $user,
+        array $parsed,
+        array $quote,
+        string $purpose,
+        string $idem,
+        string $merchantUrl
+    ): array {
+        $phone = $agent['user_phone'];
+        $expiresAtUnix = time() + self::NAIRA_TTL_SECONDS;
+        $expiresAtSql = $this->mysqlExpiryDatetime(self::NAIRA_TTL_SECONDS);
+        $intentId = bin2hex(random_bytes(16));
+        $agentLabel = trim((string) ($agent['name'] ?? '')) !== ''
+            ? (string) $agent['name']
+            : substr($agent['agent_id'], 0, 8);
+
+        $amountNgn = $parsed['amount_ngn'];
+        $crypto = (string) $quote['crypto_amount'];
+        $asset = (string) $quote['asset'];
+        $account = (string) $quote['account'];
+        $bankName = (string) $quote['bank_name'];
+        $accountName = (string) $quote['account_name'];
+        $sender = (string) $quote['sender'];
+        $displayNgn = AgentNairaAmount::display($amountNgn);
+        $roundNote = !empty($parsed['rounded_up'])
+            ? ' (rounded up from ' . $parsed['requested'] . ')'
+            : '';
+
+        $sellCtx = [
+            'fiat' => 'NGN',
+            'account_number' => $account,
+            'bank_code' => (string) $quote['bank_code'],
+            'account_name' => $accountName,
+            'bank_name' => $bankName,
+            'centiiv_verify_data' => is_array($quote['verify'] ?? null) ? $quote['verify'] : null,
+            'centiiv_banks_raw_row' => is_array($quote['banks_raw_row'] ?? null) ? $quote['banks_raw_row'] : null,
+            'target_receive_ngn' => (float) $amountNgn,
+            'receive_ngn_display' => (string) ($quote['receive_ngn_display'] ?? $amountNgn),
+            'send_naira_quick' => true,
+            'asset' => $asset,
+            'crypto_amount' => $crypto,
+            'wallet_chain' => 'stellar',
+            'sendra_intermediary_payout' => '1',
+            'sendra_requested_ngn' => $amountNgn,
+        ];
+
+        $pendingId = $this->pendingTx->create([
+            'user_phone' => $phone,
+            'tx_type' => 'offramp_stellar_centiiv',
+            'amount' => $crypto,
+            'currency' => $asset,
+            'recipient_address' => $sender,
+            'human_description' => json_encode([
+                'kind' => 'stellar_centiiv_offramp',
+                'aptos_v2' => true,
+                'chain' => 'stellar',
+                'agent_intent' => true,
+                'agent_intent_id' => $intentId,
+                'agent_id' => $agent['agent_id'],
+                'agent_name' => $agentLabel,
+                'purpose' => $purpose,
+                'origin_whatsapp_phone_id' => $this->whatsapp->getPhoneNumberId(),
+                'fiat' => 'NGN',
+                'asset' => $asset,
+                'crypto_amount' => $crypto,
+                'sendra_ledger_asset' => $asset,
+                'sendra_ledger_amount' => $crypto,
+                'target_receive_ngn' => (float) $amountNgn,
+                'receive_ngn_display' => (string) ($quote['receive_ngn_display'] ?? $amountNgn),
+                'send_naira_quick' => true,
+                'account_name' => $accountName,
+                'account_number' => $account,
+                'bank_name' => $bankName,
+                'bank_code' => (string) $quote['bank_code'],
+                'sell_ctx' => $sellCtx,
+                'needs_stellar_passkey_sign' => true,
+                'stellar_passkey_sign_kind' => 'offramp',
+                'stellar_sender_address' => $sender,
+                'merchant_url' => $merchantUrl !== '' ? $merchantUrl : null,
+                'summary' => "Agent {$agentLabel}: send ₦{$displayNgn} to {$account} {$bankName} — {$purpose}",
+            ], JSON_UNESCAPED_UNICODE),
+            'expires_at' => $expiresAtSql,
+        ]);
+
+        $this->users->setPendingTransaction($phone, $pendingId);
+        $confirmUrl = StellarPasskeyUrls::buildConfirmUrl($pendingId, $phone, $expiresAtUnix);
+
+        $bodyText =
+            "🤖 *Agent naira payment*\n\n" .
+            "Agent: *{$agentLabel}*\n" .
+            "Purpose: {$purpose}\n\n" .
+            "Send: *₦{$displayNgn}*{$roundNote}\n" .
+            "To: `{$account}`\n" .
+            "Bank: *{$bankName}*\n" .
+            "Name: *{$accountName}*\n" .
+            "Debit: *{$crypto} {$asset}* on Stellar\n\n" .
+            'Approve with your passkey, or type *cancel*.';
+
+        $notify = $this->notifyOwnerPasskeyApproval($phone, $bodyText, $confirmUrl, $amountNgn, 'NGN', $purpose);
+        $status = $notify['status'] === 'needs_user_open_chat' ? 'needs_user_open_chat' : 'awaiting_approval';
+
+        $nairaPayload = [
+            'amount_ngn' => $amountNgn,
+            'requested_amount' => $parsed['requested'],
+            'rounded_up' => !empty($parsed['rounded_up']),
+            'account' => $account,
+            'bank' => $bankName,
+            'bank_code' => (string) $quote['bank_code'],
+            'account_name' => $accountName,
+            'crypto_amount' => $crypto,
+            'asset' => $asset,
+            'rate_hint' => $quote['rate_hint'] ?? null,
+            'merchant_url' => $merchantUrl !== '' ? $merchantUrl : null,
+        ];
+
+        $this->insertIntent([
+            'id' => $intentId,
+            'agent_id' => $agent['agent_id'],
+            'user_phone' => $phone,
+            'intent_type' => 'naira',
+            'mode' => 'passkey',
+            'status' => $status,
+            'amount' => $crypto,
+            'currency' => $asset,
+            'chain' => 'stellar',
+            'recipient_address' => $account,
+            'purpose' => $purpose,
+            'wa_window' => $notify['wa_window'],
+            'wa_notify_status' => $notify['wa_notify_status'],
+            'wa_fee_usd' => $notify['wa_fee_usd'],
+            'idempotency_key' => $idem !== '' ? $idem : null,
+            'pending_tx_id' => $pendingId,
+            'payload_json' => json_encode([
+                'confirm_url' => $confirmUrl,
+                'wa' => $notify,
+                'naira' => $nairaPayload,
+            ], JSON_UNESCAPED_UNICODE),
             'expires_at' => $expiresAtSql,
         ]);
 
@@ -480,22 +885,45 @@ final class AgentIntentService
         $agentLabel = trim((string) ($agent['name'] ?? '')) !== ''
             ? (string) $agent['name']
             : substr($agent['agent_id'], 0, 8);
+        $naira = is_array($payload) && is_array($payload['naira'] ?? null) ? $payload['naira'] : null;
 
-        $bodyText =
-            "🤖 *Agent payment request*\n\n" .
-            "Agent: *{$agentLabel}*\n" .
-            "Purpose: {$purpose}\n\n" .
-            "Send: *{$amount} {$currency}* on Stellar\n" .
-            "To: `{$shortAddr}`\n\n" .
-            'Approve with your passkey, or type *cancel*.';
+        if ((string) ($row['intent_type'] ?? '') === 'naira' && is_array($naira)) {
+            $amountNgn = (string) ($naira['amount_ngn'] ?? '');
+            $displayNgn = AgentNairaAmount::display($amountNgn);
+            $roundNote = !empty($naira['rounded_up'])
+                ? ' (rounded up from ' . (string) ($naira['requested_amount'] ?? '') . ')'
+                : '';
+            $bodyText =
+                "🤖 *Agent naira payment*\n\n" .
+                "Agent: *{$agentLabel}*\n" .
+                "Purpose: {$purpose}\n\n" .
+                "Send: *₦{$displayNgn}*{$roundNote}\n" .
+                'To: `' . (string) ($naira['account'] ?? $recipient) . "`\n" .
+                'Bank: *' . (string) ($naira['bank'] ?? '') . "*\n" .
+                'Name: *' . (string) ($naira['account_name'] ?? '') . "*\n" .
+                'Debit: *' . (string) ($naira['crypto_amount'] ?? $amount) . ' ' . (string) ($naira['asset'] ?? $currency) . "* on Stellar\n\n" .
+                'Approve with your passkey, or type *cancel*.';
+            $notifyAmount = $amountNgn;
+            $notifyCurrency = 'NGN';
+        } else {
+            $bodyText =
+                "🤖 *Agent payment request*\n\n" .
+                "Agent: *{$agentLabel}*\n" .
+                "Purpose: {$purpose}\n\n" .
+                "Send: *{$amount} {$currency}* on Stellar\n" .
+                "To: `{$shortAddr}`\n\n" .
+                'Approve with your passkey, or type *cancel*.';
+            $notifyAmount = $amount;
+            $notifyCurrency = $currency;
+        }
 
         $alreadyFee = (float) ($row['wa_fee_usd'] ?? 0);
         $notify = $this->notifyOwnerPasskeyApproval(
             $agent['user_phone'],
             $bodyText,
             $confirmUrl,
-            $amount,
-            $currency,
+            $notifyAmount,
+            $notifyCurrency,
             $purpose
         );
 
@@ -550,21 +978,24 @@ final class AgentIntentService
             throw new \InvalidArgumentException('This agent is not allowed to use autonomous mode');
         }
 
-        $demoAddress = trim((string) ($_ENV['AGENT_DEMO_STELLAR_ADDRESS'] ?? getenv('AGENT_DEMO_STELLAR_ADDRESS') ?: ''));
-        $demoKey = trim((string) (
-            $_ENV['AGENT_DEMO_STELLAR_ENCRYPTED_PRIVATE_KEY']
-            ?? getenv('AGENT_DEMO_STELLAR_ENCRYPTED_PRIVATE_KEY')
-            ?: ''
-        ));
-        if ($demoAddress === '' || $demoKey === '') {
-            throw new \InvalidArgumentException(
-                'Autonomous demo wallet not configured (AGENT_DEMO_STELLAR_ADDRESS / AGENT_DEMO_STELLAR_ENCRYPTED_PRIVATE_KEY)'
+        $wallets = new AgentWalletService($this->db, $this->stellar);
+        $wallet = $wallets->credentials($agent['agent_id']);
+        if ($wallet === null) {
+            $wallets->provision($agent['agent_id'], $agent['user_phone']);
+            $wallet = $wallets->credentials($agent['agent_id']);
+        }
+        if ($wallet === null) {
+            throw new \InvalidArgumentException('Agent autonomous wallet is not provisioned');
+        }
+        $need = (float) $amount;
+        $have = (new AgentWalletService($this->db, $this->stellar))->present($agent['agent_id']);
+        $bal = strtoupper($currency) === 'USDT' ? (float) $have['USDT'] : (float) $have['USDC'];
+        if ($bal + 0.0000001 < $need) {
+            throw new AgentPolicyException(
+                'insufficient_agent_balance',
+                'Agent wallet balance is insufficient; owner must fund the agent wallet'
             );
         }
-        if (!StellarAddress::isValid($demoAddress)) {
-            throw new \InvalidArgumentException('AGENT_DEMO_STELLAR_ADDRESS is invalid');
-        }
-        $demoAddress = StellarAddress::normalize($demoAddress);
 
         $intentId = bin2hex(random_bytes(16));
         $expiresAt = time() + self::TTL_SECONDS;
@@ -583,15 +1014,15 @@ final class AgentIntentService
             'idempotency_key' => $idem !== '' ? $idem : null,
             'pending_tx_id' => null,
             'payload_json' => json_encode([
-                'demo_wallet' => $demoAddress,
+                'agent_wallet' => $wallet['address'],
                 'memo' => $memo,
             ] + $extraPayload, JSON_UNESCAPED_UNICODE),
             'expires_at' => date('Y-m-d H:i:s', $expiresAt),
         ]);
 
         $payload = [
-            'sender_address' => $demoAddress,
-            'encrypted_stellar_private_key' => $demoKey,
+            'sender_address' => $wallet['address'],
+            'encrypted_stellar_private_key' => $wallet['encrypted_key'],
             'recipient' => $recipient,
             'amount' => $amount,
             'currency' => $currency,
@@ -610,7 +1041,7 @@ final class AgentIntentService
                 'result_json' => json_encode([
                     'tx_hash' => $hash,
                     'explorer_url' => $explorer,
-                    'demo_wallet' => $demoAddress,
+                    'agent_wallet' => $wallet['address'],
                 ], JSON_UNESCAPED_UNICODE),
             ]);
         } else {
@@ -627,6 +1058,258 @@ final class AgentIntentService
         $row = $this->findOwned($agent['agent_id'], $intentId);
 
         return $this->present($row ?? ['id' => $intentId, 'status' => 'failed']);
+    }
+
+    /**
+     * @param array{agent_id: string, user_phone: string, allow_autonomous: bool, name?: string} $agent
+     * @param array<string, mixed> $extraPayload
+     * @return array<string, mixed>
+     */
+    private function createAutonomousX402(
+        array $agent,
+        string $amount,
+        string $recipient,
+        string $purpose,
+        string $idem,
+        array $extraPayload
+    ): array {
+        if (empty($agent['allow_autonomous'])) {
+            throw new \InvalidArgumentException('This agent is not allowed to use autonomous mode');
+        }
+
+        $wallets = new AgentWalletService($this->db, $this->stellar);
+        $wallet = $wallets->credentials($agent['agent_id']);
+        if ($wallet === null) {
+            $wallets->provision($agent['agent_id'], $agent['user_phone']);
+            $wallet = $wallets->credentials($agent['agent_id']);
+        }
+        if ($wallet === null) {
+            throw new \InvalidArgumentException('Agent autonomous wallet is not provisioned');
+        }
+        $have = $wallets->present($agent['agent_id']);
+        if (AgentAmount::cmp((string) $have['USDC'], $amount) < 0) {
+            throw new AgentPolicyException(
+                'insufficient_agent_balance',
+                'Agent wallet balance is insufficient; owner must fund the agent wallet'
+            );
+        }
+
+        $intentId = bin2hex(random_bytes(16));
+        $expiresAt = time() + self::TTL_SECONDS;
+        $this->insertIntent([
+            'id' => $intentId,
+            'agent_id' => $agent['agent_id'],
+            'user_phone' => $agent['user_phone'],
+            'intent_type' => 'x402_pay',
+            'mode' => 'autonomous',
+            'status' => 'processing',
+            'amount' => $amount,
+            'currency' => 'USDC',
+            'chain' => 'stellar',
+            'recipient_address' => $recipient,
+            'purpose' => $purpose,
+            'idempotency_key' => $idem !== '' ? $idem : null,
+            'pending_tx_id' => null,
+            'payload_json' => json_encode([
+                'agent_wallet' => $wallet['address'],
+            ] + $extraPayload, JSON_UNESCAPED_UNICODE),
+            'expires_at' => date('Y-m-d H:i:s', $expiresAt),
+        ]);
+
+        $x402 = is_array($extraPayload['x402'] ?? null) ? $extraPayload['x402'] : [];
+        try {
+            $resource = trim((string) ($x402['resource'] ?? ''));
+            $live = (new AgentX402Client())->fetchQuote($resource);
+            if (($live['kind'] ?? '') !== 'stellar_v2') {
+                throw new \RuntimeException('Live resource is no longer a Stellar x402 quote');
+            }
+            if (!AgentAmount::equals((string) ($live['amount'] ?? ''), $amount)) {
+                throw new \RuntimeException('x402 amount changed; cancel and retry');
+            }
+            if (strcasecmp((string) ($live['pay_to'] ?? ''), $recipient) !== 0) {
+                throw new \RuntimeException('x402 payTo changed; cancel and retry');
+            }
+            (new AgentPolicyService($this->db))->assertAllowed(
+                $agent,
+                $amount,
+                $recipient,
+                !empty($extraPayload['owner_whatsapp_paste']),
+                $resource
+            );
+            $x402['accepted'] = $live['accepted'] ?? ($x402['accepted'] ?? null);
+            $x402['resource_obj'] = $live['resource_obj'] ?? ($x402['resource_obj'] ?? ['url' => $resource]);
+            $x402['host'] = $live['host'] ?? ($x402['host'] ?? null);
+            $signed = $this->stellar->x402Sign([
+                'from' => $wallet['address'],
+                'sender_address' => $wallet['address'],
+                'encrypted_stellar_private_key' => $wallet['encrypted_key'],
+                'asset' => (string) ($x402['asset'] ?? ''),
+                'payTo' => $recipient,
+                'amountStroops' => (string) ($x402['amount_stroops'] ?? AgentAmount::toStroops($amount)),
+                'maxTimeoutSeconds' => (int) ($x402['maxTimeoutSeconds'] ?? 60),
+            ]);
+            if (empty($signed['success']) || empty($signed['transaction'])) {
+                throw new \RuntimeException((string) ($signed['error'] ?? 'x402 sign failed'));
+            }
+            $settled = (new AgentX402Client())->settle(
+                (string) ($x402['resource'] ?? ''),
+                $x402,
+                (string) $signed['transaction'],
+                $wallet['address']
+            );
+            $this->updateIntent($intentId, [
+                'status' => 'completed',
+                'result_json' => json_encode([
+                    'tx_hash' => $settled['tx_hash'] ?? '',
+                    'explorer_url' => $settled['explorer_url'] ?? null,
+                    'agent_wallet' => $wallet['address'],
+                    'x402' => true,
+                    'resource' => $x402['resource'] ?? null,
+                    'body' => $settled['body'] ?? '',
+                    'content_type' => $settled['content_type'] ?? '',
+                    'settlement' => $settled['settlement'] ?? null,
+                ], JSON_UNESCAPED_UNICODE),
+            ]);
+        } catch (\Throwable $e) {
+            $this->updateIntent($intentId, [
+                'status' => 'failed',
+                'error_message' => mb_substr($e->getMessage(), 0, 512),
+            ]);
+        }
+
+        $row = $this->findOwned($agent['agent_id'], $intentId);
+
+        return $this->present($row ?? ['id' => $intentId, 'status' => 'failed']);
+    }
+
+    /**
+     * After the owner Face ID-signs an x402 auth entry, settle with the merchant.
+     *
+     * @param array<string, mixed> $pending
+     * @param array<string, mixed> $user
+     * @return array<string, mixed>
+     */
+    public function completeX402Passkey(array $pending, array $user, string $signedTransaction): array
+    {
+        $pendingId = (string) ($pending['id'] ?? '');
+        $meta = $this->pendingTx->decodeMeta($pending);
+        if (empty($meta['x402_client']) || !is_array($meta['x402'] ?? null)) {
+            throw new \InvalidArgumentException('Pending transaction is not an x402 client payment');
+        }
+        $x402 = $meta['x402'];
+        $resource = trim((string) ($x402['resource'] ?? ''));
+        $client = new AgentX402Client();
+        $live = $client->fetchQuote($resource);
+        if (($live['kind'] ?? '') === 'already_unlocked') {
+            $this->pendingTx->updateStatus($pendingId, 'confirmed', (string) ($pending['tx_hash'] ?? ''));
+            $this->pendingTx->mergeMeta($pendingId, [
+                'stellar_passkey_signed' => true,
+                'x402_already_unlocked' => true,
+                'x402_body' => $live['body'] ?? '',
+                'x402_content_type' => $live['content_type'] ?? '',
+            ]);
+            $this->users->clearPendingTransaction((string) ($pending['user_phone'] ?? ''));
+            $this->syncIntentFromPending($pendingId, [
+                'already_unlocked' => true,
+                'body' => $live['body'] ?? '',
+                'content_type' => $live['content_type'] ?? '',
+                'resource' => $resource,
+                'x402' => true,
+            ]);
+
+            return [
+                'success' => true,
+                'already' => true,
+                'tx_hash' => (string) ($pending['tx_hash'] ?? ''),
+                'body' => $live['body'] ?? '',
+                'content_type' => (string) ($live['content_type'] ?? ''),
+                'resource' => $resource,
+                'amount' => (string) ($pending['amount'] ?? ''),
+            ];
+        }
+        if (($live['kind'] ?? '') !== 'stellar_v2') {
+            throw new \RuntimeException('Live resource is no longer a Stellar x402 quote');
+        }
+        if (!AgentAmount::equals((string) ($live['amount'] ?? ''), (string) ($x402['amount'] ?? $pending['amount'] ?? ''))) {
+            throw new \RuntimeException('x402 amount changed; cancel and retry');
+        }
+        if (strcasecmp((string) ($live['pay_to'] ?? ''), (string) ($x402['pay_to'] ?? '')) !== 0) {
+            throw new \RuntimeException('x402 payTo changed; cancel and retry');
+        }
+        $agentId = trim((string) ($meta['agent_id'] ?? ''));
+        if ($agentId !== '') {
+            (new AgentPolicyService($this->db))->assertAllowed(
+                ['agent_id' => $agentId],
+                (string) ($live['amount'] ?? $pending['amount'] ?? ''),
+                (string) ($live['pay_to'] ?? $x402['pay_to'] ?? ''),
+                !empty($meta['owner_whatsapp_paste']),
+                $resource
+            );
+        }
+
+        $payer = StellarAddress::passkeyFromUser($user) ?? '';
+        $settled = $client->settle($resource, $live, $signedTransaction, $payer !== '' ? $payer : null);
+        $hash = (string) ($settled['tx_hash'] ?? '');
+        $this->pendingTx->updateStatus($pendingId, 'confirmed', $hash !== '' ? $hash : null);
+        $this->pendingTx->mergeMeta($pendingId, [
+            'stellar_passkey_signed' => true,
+            'transfer_tx_hash' => $hash,
+            'transfer_completed_at' => gmdate('c'),
+            'x402_body' => $settled['body'] ?? '',
+            'x402_content_type' => $settled['content_type'] ?? '',
+            'x402_settlement' => $settled['settlement'] ?? null,
+        ]);
+        $this->users->clearPendingTransaction((string) ($pending['user_phone'] ?? ''));
+        $this->syncIntentFromPending($pendingId, [
+            'tx_hash' => $hash,
+            'explorer_url' => $settled['explorer_url'] ?? null,
+            'x402' => true,
+            'resource' => $resource,
+            'body' => $settled['body'] ?? '',
+            'content_type' => $settled['content_type'] ?? '',
+            'settlement' => $settled['settlement'] ?? null,
+        ]);
+
+        $phone = (string) ($pending['user_phone'] ?? '');
+        $amount = (string) ($pending['amount'] ?? '');
+        $explorer = (string) ($settled['explorer_url'] ?? '');
+        $msg = "✅ *x402 payment completed*\n\nPaid: *{$amount} USDC*\nUnlocked the paid resource.";
+        if ($phone !== '') {
+            if ($explorer !== '') {
+                $this->whatsapp->sendCTAUrlButton($phone, $msg, 'View on Stellar', $explorer);
+            } else {
+                $this->whatsapp->sendMessage($phone, $msg);
+            }
+        }
+
+        return [
+            'success' => true,
+            'tx_hash' => $hash,
+            'explorer_url' => $explorer,
+            'body' => $settled['body'] ?? '',
+            'content_type' => (string) ($settled['content_type'] ?? ''),
+            'resource' => $resource,
+            'amount' => (string) ($pending['amount'] ?? ''),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $result
+     */
+    private function syncIntentFromPending(string $pendingId, array $result): void
+    {
+        $stmt = $this->db->prepare(
+            'SELECT id FROM agent_intents WHERE pending_tx_id = :pid LIMIT 1'
+        );
+        $stmt->execute(['pid' => $pendingId]);
+        $id = $stmt->fetchColumn();
+        if (!is_string($id) || $id === '') {
+            return;
+        }
+        $this->updateIntent($id, [
+            'status' => 'completed',
+            'result_json' => json_encode($result, JSON_UNESCAPED_UNICODE),
+        ]);
     }
 
     private function resolveRecipient(string $recipient, string $chain): string
@@ -708,6 +1391,11 @@ final class AgentIntentService
                     'final_destination' => $meta['final_destination'] ?? null,
                     'net_amount' => $meta['net_amount'] ?? null,
                     'fee_amount' => $meta['fee_amount'] ?? null,
+                    'x402' => !empty($meta['x402_client']),
+                    'resource' => is_array($meta['x402'] ?? null) ? ($meta['x402']['resource'] ?? null) : null,
+                    'body' => $meta['x402_body'] ?? null,
+                    'content_type' => $meta['x402_content_type'] ?? null,
+                    'settlement' => $meta['x402_settlement'] ?? null,
                 ], JSON_UNESCAPED_UNICODE);
             }
             if ($mapped === 'failed') {
@@ -867,6 +1555,11 @@ final class AgentIntentService
                 'fee_charged_at' => $row['wa_fee_charged_at'] ?? null,
             ],
             'fee_hop' => is_array($payload) ? ($payload['fee_hop'] ?? null) : null,
+            'x402' => is_array($payload) ? ($payload['x402'] ?? null) : null,
+            'naira' => is_array($payload) ? ($payload['naira'] ?? null) : null,
+            'amount_ngn' => is_array($payload) && is_array($payload['naira'] ?? null)
+                ? ($payload['naira']['amount_ngn'] ?? null)
+                : null,
             'result' => is_array($result) ? $result : null,
             'error' => $row['error_message'] ?? null,
             'expires_at' => $row['expires_at'] ?? null,
@@ -975,22 +1668,7 @@ final class AgentIntentService
 
     private static function normalizeAmount(mixed $raw): ?string
     {
-        if (is_int($raw) || is_float($raw)) {
-            $n = (float) $raw;
-        } elseif (is_string($raw)) {
-            $raw = trim(str_replace(',', '', $raw));
-            if ($raw === '' || !is_numeric($raw)) {
-                return null;
-            }
-            $n = (float) $raw;
-        } else {
-            return null;
-        }
-        if ($n <= 0 || $n > 1_000_000) {
-            return null;
-        }
-
-        return number_format($n, 2, '.', '');
+        return AgentAmount::normalize($raw);
     }
 
     /**

@@ -20,6 +20,8 @@ final class PinConfirmTokenService
     public const MODE_STELLAR_PASSKEY = 'stellar_passkey';
     /** Confirm Stellar send/offramp by signing with the passkey. */
     public const MODE_STELLAR_PASSKEY_CONFIRM = 'stellar_passkey_confirm';
+    /** View an already-settled Stellar x402 unlock. Cannot sign or pay. */
+    public const MODE_STELLAR_X402_UNLOCK = 'stellar_x402_unlock';
     /** Aptos native WebAuthn (AIP-66) passkey registration page. */
     public const MODE_APTOS_PASSKEY = 'aptos_passkey';
     /** Confirm Aptos send/offramp by signing with the passkey. */
@@ -31,6 +33,12 @@ final class PinConfirmTokenService
      * Same registration UX as unified_passkey, but preferences flip only after fund sweep.
      */
     public const MODE_UNIFIED_PASSKEY_MIGRATE = 'unified_passkey_migrate';
+    /** Owner agents dashboard (WhatsApp-issued signed link). */
+    public const MODE_AGENT_DASHBOARD = 'agent_dashboard';
+    /** One-time agent API key reveal after passkey. */
+    public const MODE_AGENT_KEY_REVEAL = 'agent_key_reveal';
+    /** Passkey-gated agent owner action (enable autonomous). */
+    public const MODE_AGENT_PASSKEY_ACTION = 'agent_passkey_action';
 
     public static function secret(): string
     {
@@ -80,6 +88,11 @@ final class PinConfirmTokenService
         return self::issue(self::MODE_STELLAR_PASSKEY_CONFIRM, $phone, $expiresAt, $pendingId);
     }
 
+    public static function issueStellarX402Unlock(string $pendingId, string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_STELLAR_X402_UNLOCK, $phone, $expiresAt, $pendingId);
+    }
+
     public static function issueAptosPasskey(string $phone, int $expiresAt): string
     {
         return self::issue(self::MODE_APTOS_PASSKEY, $phone, $expiresAt);
@@ -100,6 +113,21 @@ final class PinConfirmTokenService
         return self::issue(self::MODE_UNIFIED_PASSKEY_MIGRATE, $phone, $expiresAt);
     }
 
+    public static function issueAgentDashboard(string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_AGENT_DASHBOARD, $phone, $expiresAt);
+    }
+
+    public static function issueAgentKeyReveal(string $revealId, string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_AGENT_KEY_REVEAL, $phone, $expiresAt, $revealId);
+    }
+
+    public static function issueAgentPasskeyAction(string $actionId, string $phone, int $expiresAt): string
+    {
+        return self::issue(self::MODE_AGENT_PASSKEY_ACTION, $phone, $expiresAt, $actionId);
+    }
+
     /**
      * @return string URL-safe token
      */
@@ -115,7 +143,10 @@ final class PinConfirmTokenService
             self::MODE_CONFIRM,
             self::MODE_ARC_PASSKEY_CONFIRM,
             self::MODE_STELLAR_PASSKEY_CONFIRM,
+            self::MODE_STELLAR_X402_UNLOCK,
             self::MODE_APTOS_PASSKEY_CONFIRM,
+            self::MODE_AGENT_KEY_REVEAL,
+            self::MODE_AGENT_PASSKEY_ACTION,
         ], true);
         if ($needsPending && $pendingId !== null && $pendingId !== '') {
             $payload['pid'] = $pendingId;
@@ -135,7 +166,7 @@ final class PinConfirmTokenService
     /**
      * @return ?array{mode: string, pending_id?: string, phone: string, exp: int}
      */
-    public static function verify(string $token): ?array
+    public static function verify(string $token, bool $allowExpired = false): ?array
     {
         $token = trim($token);
         if ($token === '' || !str_contains($token, '.')) {
@@ -187,7 +218,10 @@ final class PinConfirmTokenService
             self::MODE_CONFIRM,
             self::MODE_ARC_PASSKEY_CONFIRM,
             self::MODE_STELLAR_PASSKEY_CONFIRM,
+            self::MODE_STELLAR_X402_UNLOCK,
             self::MODE_APTOS_PASSKEY_CONFIRM,
+            self::MODE_AGENT_KEY_REVEAL,
+            self::MODE_AGENT_PASSKEY_ACTION,
         ], true) && $pendingId === '') {
             return null;
         }
@@ -200,15 +234,19 @@ final class PinConfirmTokenService
             self::MODE_ARC_PASSKEY_CONFIRM,
             self::MODE_STELLAR_PASSKEY,
             self::MODE_STELLAR_PASSKEY_CONFIRM,
+            self::MODE_STELLAR_X402_UNLOCK,
             self::MODE_APTOS_PASSKEY,
             self::MODE_APTOS_PASSKEY_CONFIRM,
             self::MODE_UNIFIED_PASSKEY,
             self::MODE_UNIFIED_PASSKEY_MIGRATE,
+            self::MODE_AGENT_DASHBOARD,
+            self::MODE_AGENT_KEY_REVEAL,
+            self::MODE_AGENT_PASSKEY_ACTION,
         ], true)) {
             return null;
         }
 
-        if ($exp < time()) {
+        if (!$allowExpired && $exp < time()) {
             return null;
         }
 

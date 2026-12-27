@@ -47,8 +47,8 @@ final class AgentReadService
             $out['wallets'][] = [
                 'chain' => 'aptos',
                 'address' => $aptos,
-                'USDC' => number_format($wUsdc, 2, '.', ''),
-                'USDT' => number_format($wUsdt, 2, '.', ''),
+                'USDC' => AgentAmount::display($wUsdc),
+                'USDT' => AgentAmount::display($wUsdt),
                 'ok' => is_array($row),
             ];
         }
@@ -63,8 +63,8 @@ final class AgentReadService
             $out['wallets'][] = [
                 'chain' => 'stellar',
                 'address' => $stellar,
-                'USDC' => number_format($wUsdc, 2, '.', ''),
-                'USDT' => number_format($wUsdt, 2, '.', ''),
+                'USDC' => AgentAmount::display($wUsdc),
+                'USDT' => AgentAmount::display($wUsdt),
                 'passkey' => StellarPasskeyUrls::userHasPasskey($user),
                 'preferred' => strtolower(trim((string) ($user['preferred_stellar_wallet'] ?? 'custodial'))),
                 'ok' => is_array($row),
@@ -79,15 +79,15 @@ final class AgentReadService
             $out['wallets'][] = [
                 'chain' => 'arc',
                 'address' => $arc,
-                'USDC' => number_format($wUsdc, 2, '.', ''),
+                'USDC' => AgentAmount::display($wUsdc),
                 'USDT' => '0.00',
                 'ok' => is_array($row),
             ];
         }
 
         $out['totals'] = [
-            'USDC' => number_format($usdc, 2, '.', ''),
-            'USDT' => number_format($usdt, 2, '.', ''),
+            'USDC' => AgentAmount::display($usdc),
+            'USDT' => AgentAmount::display($usdt),
         ];
         $out['pending_agent_wa_fee_usd'] = number_format(
             (float) ($user['pending_agent_wa_fee_usd'] ?? 0),
@@ -97,6 +97,15 @@ final class AgentReadService
         );
 
         return $out;
+    }
+
+    /**
+     * @param array<string, mixed> $agent
+     * @return array<string, mixed>
+     */
+    public function agentWallet(array $agent, AgentWalletService $wallets): array
+    {
+        return $wallets->present((string) ($agent['agent_id'] ?? ''));
     }
 
     /**

@@ -384,7 +384,7 @@ function sendra_try_recover_centiiv_offramp(
         // Kora MoMo/bank path (KES/GHS/TZS/EGP/…): Centiiv NGN pool → fund Kora → (webhook/cron) convert+disburse.
         if (\AptosV2\Support\PayoutRailResolver::isKoraRail($meta)) {
             $koraRepo = new \AptosV2\Persistence\PendingTransactionRepository($db);
-            $ok = sendra_centiiv_recover_kora_momo($db, $wa, $row, $meta, $orderId, $phone);
+            $ok = sendra_centiiv_recover_kora_momo($db, $wa, $row, $meta, $orderId, $phone, $data);
             if (!$ok) {
                 sendra_centiiv_release_terminal_lock($orderId);
                 // mergeMeta only — never full-replace stale $meta (wipes funding tracking / errors).
@@ -586,6 +586,7 @@ function sendra_centiiv_order_is_intermediary(array $data, array $meta): bool
  *
  * @param array<string, mixed> $row
  * @param array<string, mixed> $meta
+ * @param array<string, mixed> $orderData Centiiv GET /requests/{id} data (for live fulfillment NGN)
  */
 function sendra_centiiv_recover_kora_momo(
     \PDO $db,
@@ -593,7 +594,8 @@ function sendra_centiiv_recover_kora_momo(
     array $row,
     array $meta,
     string $orderId,
-    string $phone
+    string $phone,
+    array $orderData = []
 ): bool {
     unset($wa);
     if (!empty($meta['kora_disburse_reference'])) {
@@ -609,30 +611,63 @@ function sendra_centiiv_recover_kora_momo(
         $meta = array_merge($meta['sell_ctx'], $meta);
     }
 
-    $transferNgn = (float) ($meta['kora_transfer_ngn'] ?? 0);
-    if ($transferNgn < 100) {
-        $netNgn = (float) ($meta['kora_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
-        if ($netNgn >= 100) {
-            $den = max(1, 10000 - \App\Services\SendraKoraRampService::depositFeeBps());
-            $transferNgn = round($netNgn * 10000 / $den, 2);
+    $repo = new \AptosV2\Persistence\PendingTransactionRepository($db);
+
+    // Prefer live Centiiv fulfillment over quote-time kora_transfer_ngn gross-up.
+    $fulfillmentNgn = \App\Services\SendraKoraRampService::fulfillmentNgnFromCentiivOrder($orderData);
+    if ($fulfillmentNgn === null || $fulfillmentNgn < 100) {
+        $stored = (float) ($meta['centiiv_fulfillment_ngn'] ?? 0);
+        if ($stored >= 100) {
+            $fulfillmentNgn = $stored;
         }
     }
-    if ($transferNgn < 100) {
-        error_log('oneclick poll Kora: missing transfer NGN for order ' . $orderId);
+    if ($fulfillmentNgn === null || $fulfillmentNgn < 100) {
+        error_log('oneclick poll Kora: missing Centiiv fulfillment NGN for order ' . $orderId);
 
         return false;
     }
 
-    $repo = new \AptosV2\Persistence\PendingTransactionRepository($db);
+    $quotedTransferWas = (float) ($meta['kora_transfer_ngn'] ?? 0);
+    // Capture prior attempted fund BEFORE size patch overwrites kora_funding_amount_ngn.
+    $priorFundAttempt = (float) ($meta['kora_funding_amount_ngn'] ?? $meta['kora_transfer_ngn'] ?? 0);
+    $priorTracking = trim((string) ($meta['kora_funding_tracking_id'] ?? ''));
+    $sizePatch = \App\Services\SendraKoraRampService::sizeFromActualCentiivCredit($meta, $fulfillmentNgn);
+    $meta = array_merge($meta, $sizePatch);
+    $transferNgn = (float) $sizePatch['kora_transfer_ngn'];
+    $needNgn = (float) $sizePatch['kora_ngn_amount'];
+    $repo->mergeMeta($pendingId, $sizePatch);
+    error_log(
+        'oneclick poll Kora: sized from fulfillment order=' . $orderId
+        . ' fulfillment=' . $fulfillmentNgn
+        . ' transfer=' . $transferNgn
+        . ' need_on_kora=' . $needNgn
+        . ' quoted_transfer_was=' . $quotedTransferWas
+    );
 
-    // Already funded → never Centiiv-fund again; convert only when Kora NGN balance covers need.
-    if (!empty($meta['kora_funding_tracking_id'])) {
-        $needNgn = (float) ($meta['kora_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
-        if ($needNgn < 1) {
-            $needNgn = (float) ($meta['kora_funding_amount_ngn'] ?? $transferNgn);
-        }
+    // Already funded → convert only when Kora NGN balance covers need.
+    // Oversize failed funds (quoted gross > fulfillment, credit never arrived): clear and re-fund.
+    if ($priorTracking !== '') {
+        $meta['kora_funding_tracking_id'] = $priorTracking;
         $avail = \App\Services\SendraKoraApiClient::availableBalance('NGN');
-        if ($needNgn >= 1 && $avail + 0.5 < $needNgn) {
+        $priorFund = $priorFundAttempt;
+        $oversizeFailed = $avail + 0.5 < $needNgn
+            && $priorFund > $fulfillmentNgn + 0.5
+            && $avail < 100.0;
+        if ($oversizeFailed) {
+            error_log(
+                'oneclick poll Kora: clearing oversize failed fund order=' . $orderId
+                . ' prior=' . $priorFund . ' fulfillment=' . $fulfillmentNgn . ' avail=' . $avail
+            );
+            $repo->mergeMeta($pendingId, [
+                'kora_funding_tracking_id' => '',
+                'kora_funding_error' => 'cleared_oversize_vs_fulfillment',
+                'kora_oversize_fund_cleared_at' => gmdate('c'),
+                'kora_oversize_fund_prior_ngn' => $priorFund,
+                'awaiting_kora_credit' => false,
+                'status_hint' => 'kora_refund_oversize',
+            ]);
+            $meta['kora_funding_tracking_id'] = '';
+        } elseif ($needNgn >= 1 && $avail + 0.5 < $needNgn) {
             $repo->mergeMeta($pendingId, [
                 'awaiting_kora_credit' => true,
                 'kora_balance_poll_ngn' => $avail,
@@ -644,63 +679,63 @@ function sendra_centiiv_recover_kora_momo(
             );
 
             return false;
-        }
+        } else {
+            $claim = $db->prepare(
+                "UPDATE pending_transactions
+                 SET human_description = JSON_SET(
+                    COALESCE(NULLIF(human_description, ''), '{}'),
+                    '$.kora_disburse_started', true,
+                    '$.kora_disburse_started_at', ?
+                 )
+                 WHERE id = ?
+                   AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(human_description, '$.kora_disburse_reference')), '') = ''
+                   AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(human_description, '$.kora_disburse_started')), '') <> 'true'"
+            );
+            $claim->execute([gmdate('c'), $pendingId]);
+            if ($claim->rowCount() < 1) {
+                $fresh = $repo->findById($pendingId);
+                $decoded = is_array($fresh)
+                    ? (json_decode((string) ($fresh['human_description'] ?? ''), true) ?: [])
+                    : [];
+                if (!empty($decoded['kora_disburse_reference'])) {
+                    return true;
+                }
+                error_log('oneclick poll Kora: convert claim lost order=' . $orderId);
 
-        $claim = $db->prepare(
-            "UPDATE pending_transactions
-             SET human_description = JSON_SET(
-                COALESCE(NULLIF(human_description, ''), '{}'),
-                '$.kora_disburse_started', true,
-                '$.kora_disburse_started_at', ?
-             )
-             WHERE id = ?
-               AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(human_description, '$.kora_disburse_reference')), '') = ''
-               AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(human_description, '$.kora_disburse_started')), '') <> 'true'"
-        );
-        $claim->execute([gmdate('c'), $pendingId]);
-        if ($claim->rowCount() < 1) {
-            $fresh = $repo->findById($pendingId);
-            $decoded = is_array($fresh)
-                ? (json_decode((string) ($fresh['human_description'] ?? ''), true) ?: [])
-                : [];
-            if (!empty($decoded['kora_disburse_reference'])) {
-                return true;
+                return false;
             }
-            error_log('oneclick poll Kora: convert claim lost order=' . $orderId);
 
-            return false;
-        }
+            $result = \App\Services\SendraKoraRampService::convertAndDisburseFromMeta($meta);
+            if (empty($result['success'])) {
+                $err = (string) ($result['error'] ?? 'Kora transfer failed');
+                error_log('oneclick poll Kora transfer failed order=' . $orderId . ' err=' . $err);
+                $repo->mergeMeta($pendingId, [
+                    'kora_disburse_error' => $err,
+                    'kora_disburse_failed_at' => gmdate('c'),
+                    'kora_disburse_started' => false,
+                    'awaiting_kora_credit' => true,
+                ]);
 
-        $result = \App\Services\SendraKoraRampService::convertAndDisburseFromMeta($meta);
-        if (empty($result['success'])) {
-            $err = (string) ($result['error'] ?? 'Kora transfer failed');
-            error_log('oneclick poll Kora transfer failed order=' . $orderId . ' err=' . $err);
+                return false;
+            }
+
+            $ref = (string) ($result['transfer_reference'] ?? '');
+            $destAmt = (float) ($result['dest_amount'] ?? 0);
             $repo->mergeMeta($pendingId, [
-                'kora_disburse_error' => $err,
-                'kora_disburse_failed_at' => gmdate('c'),
-                'kora_disburse_started' => false,
-                'awaiting_kora_credit' => true,
+                'kora_disburse_reference' => $ref,
+                'kora_disburse_dest_amount' => $destAmt,
+                'kora_disburse_status' => 'submitted',
+                'kora_disburse_submitted_at' => gmdate('c'),
+                'status_hint' => 'kora_submitted',
+                'awaiting_kora_credit' => false,
             ]);
+            // Receipt on Kora transfer.success webhook.
 
-            return false;
+            return true;
         }
-
-        $ref = (string) ($result['transfer_reference'] ?? '');
-        $destAmt = (float) ($result['dest_amount'] ?? 0);
-        $repo->mergeMeta($pendingId, [
-            'kora_disburse_reference' => $ref,
-            'kora_disburse_dest_amount' => $destAmt,
-            'kora_disburse_status' => 'submitted',
-            'kora_disburse_submitted_at' => gmdate('c'),
-            'status_hint' => 'kora_submitted',
-            'awaiting_kora_credit' => false,
-        ]);
-        // Receipt on Kora transfer.success webhook.
-
-        return true;
     }
 
-    // Not funded yet — Centiiv → Kora only; convert deferred to webhook / balance poll.
+    // Not funded yet — Centiiv → Kora with actual fulfillment; convert deferred to webhook / balance poll.
     $fund = \App\Services\SendraKoraRampService::fundKoraReservedFromCentiiv(
         $transferNgn,
         '',
@@ -717,16 +752,19 @@ function sendra_centiiv_recover_kora_momo(
 
         return false;
     }
-    $repo->mergeMeta($pendingId, [
+    $repo->mergeMeta($pendingId, array_merge($sizePatch, [
         'kora_funding_tracking_id' => (string) ($fund['tracking_id'] ?? ''),
         'kora_funding_amount_ngn' => $transferNgn,
         'kora_funding_at' => gmdate('c'),
         'awaiting_kora_credit' => true,
         'status_hint' => 'kora_awaiting_credit',
-    ]);
+        'kora_funding_error' => null,
+    ]));
     error_log(
         'oneclick poll Kora funded awaiting credit order=' . $orderId
         . ' tracking=' . (string) ($fund['tracking_id'] ?? '')
+        . ' amount=' . $transferNgn
+        . ' (fulfillment)'
     );
 
     return false;

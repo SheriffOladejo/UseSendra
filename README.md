@@ -94,7 +94,9 @@ returns 404. PHP-FPM is 8.2 (`unix:/run/php/php8.2-fpm.sock`).
 | `migrations/` | SQL migrations |
 | `agent-api/` | Agent Intent API front controller + developer README |
 | `agents-api/` | x402 demo article paywall (humans + agents) |
-| `docs/sendra-agentic-payments.md` | Hackathon: passkey + custodial-demo→TEE architecture |
+| `docs/sendra-agentic-payments.md` | Hackathon: policy, dashboard, MCP, passkey vs autonomous agent wallets |
+| `agent-dashboard.php` | Owner agents dashboard (WhatsApp-issued signed link) |
+| `agent-mcp/` | MCP connector for Claude / other LLMs (PM2 `agent-mcp`, port 3004) |
 | `var/log/` | App logs written by PHP (indexer webhook, post-PIN offramp) |
 | `var/ramp_health.json` | Last Centiiv / 1Click / NEAR probe (`cron_ramp_health.php`) |
 | `var/sendra_intermediary_disburse/` | Idempotency files for Centiiv intermediary bank disburse |
@@ -133,7 +135,7 @@ Root crontab (live). Money-bot commands use `/var/www/sendra/wallet` (logistics 
 | every 5 min | `monitor.php` | `/var/log/sendra-monitor.log` |
 | every minute, 4× | `scripts/run_indexer_poller_15s.sh` | `/var/log/sendra-indexer-poller.log` |
 | every minute, 4× | `scripts/run_buy_quote_worker_15s.sh` | `/var/log/sendra_buy_quote_poll.log` |
-| every minute, 4× | `scripts/run_stellar_pool_index_15s.sh` | `/var/log/sendra_stellar_pool_index.log` |
+| every minute | `scripts/run_stellar_pool_index_15s.sh` | `/var/log/sendra_stellar_pool_index.log` |
 | every minute, 4× | `scripts/run_arc_index_15s.sh` | `/var/log/sendra_arc_index.log` |
 | every minute | `src/scripts/cron_oneclick_offramp_poll.php` | `/var/log/oneclick_poll.log` |
 | every minute | `src/scripts/cron_oneclick_onramp_poll.php` | `/var/log/oneclick_onramp_poll.log` |

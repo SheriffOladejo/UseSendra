@@ -9,11 +9,30 @@ use PDO;
  */
 final class AptosAdminApiService
 {
-    private const ONRAMP_TYPES = "'onramp_oneclick_centiiv', 'onramp_daya_aptos'";
+    /**
+     * WhatsApp buy / inbound crypto funding (fiat→crypto and cross-chain wallet deposits).
+     * Used for ramp volume, revenue estimate, success rate, and activity classification.
+     */
+    private const ONRAMP_TYPES = "'onramp_oneclick_centiiv', 'onramp_daya_aptos', 'onramp_daya_polymarket', 'deposit_1click_solana', 'deposit_1click_crosschain'";
 
-    private const OFFRAMP_TYPES = "'offramp_oneclick_centiiv', 'offramp_panora_oneclick_centiiv', 'offramp_centiiv', 'offramp_daya_aptos', 'offramp_stellar_centiiv', 'offramp_arc_centiiv', 'deposit_centiiv_direct_offramp'";
+    /**
+     * WhatsApp sell / bank cash-out paths across Centiiv, Daya, Kora, BoundlessPay, and
+     * direct Solana/Base/Arbitrum → Centiiv bank deposits.
+     */
+    private const OFFRAMP_TYPES = "'offramp_oneclick_centiiv', 'offramp_panora_oneclick_centiiv', 'offramp_centiiv', 'offramp_daya_aptos', 'offramp_stellar_centiiv', 'offramp_arc_centiiv', 'deposit_centiiv_direct_offramp', 'offramp_kora_centiiv_va', 'offramp_boundlesspay_centiiv_va', 'offramp_boundlesspay_xof'";
 
     private const RAMP_TYPES = self::ONRAMP_TYPES . ', ' . self::OFFRAMP_TYPES;
+
+    /**
+     * Confirmed pending types that never (or rarely) write Aptos transaction_history rows,
+     * so Overview Inflow/Outflow must add them on top of history volume.
+     */
+    private const VOLUME_INFLOW_EXTRA_TYPES = "'onramp_daya_polymarket'";
+
+    private const VOLUME_OUTFLOW_EXTRA_TYPES = "'deposit_centiiv_direct_offramp'";
+
+    /** Stablecoin / USD units only — NGN VA rows stay in success rates but not USD volume. */
+    private const USD_LIKE_CURRENCIES = "'USD', 'USDT', 'USDC', 'USDC.E', 'DAI'";
 
     private const REVENUE_RATE = 0.005;
 
@@ -21,8 +40,11 @@ final class AptosAdminApiService
 
     public function overview(): array
     {
-        $inflowUsd = $this->sumHistoryVolume('in');
-        $outflowUsd = $this->sumHistoryVolume('out');
+        // Aptos wallet ledger + cross-chain / Polygon paths that skip transaction_history.
+        $inflowUsd = $this->sumHistoryVolume('in')
+            + $this->sumRampVolume(self::VOLUME_INFLOW_EXTRA_TYPES);
+        $outflowUsd = $this->sumHistoryVolume('out')
+            + $this->sumRampVolume(self::VOLUME_OUTFLOW_EXTRA_TYPES);
         $totalVolumeUsd = $inflowUsd + $outflowUsd;
 
         $onrampUsd = $this->sumRampVolume(self::ONRAMP_TYPES);
@@ -640,7 +662,9 @@ final class AptosAdminApiService
         return (float) $this->scalar(
             "SELECT COALESCE(SUM(amount), 0)
              FROM pending_transactions
-             WHERE status = 'confirmed' AND tx_type IN ({$txTypes})"
+             WHERE status = 'confirmed'
+               AND tx_type IN ({$txTypes})
+               AND UPPER(currency) IN (" . self::USD_LIKE_CURRENCIES . ")"
         );
     }
 

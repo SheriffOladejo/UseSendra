@@ -21,6 +21,16 @@ final class SendraTxMonitorService
 
     public const SCUML_NGN_BUSINESS = 10000000.0;
 
+    /**
+     * Activity pause gates.
+     * Near-₦50k structuring stays tight; destination gates stay raised for busy days.
+     */
+    public const NEAR_LIMIT_HOLD_AFTER = 4;
+
+    public const MANY_DESTINATIONS_HOLD_AFTER = 30;
+
+    public const MANY_PHONES_ONE_DEST_HOLD_AFTER = 30;
+
     /** @var array<string, bool> */
     private array $businessCache = [];
 
@@ -137,7 +147,7 @@ final class SendraTxMonitorService
         $this->holdNearLimit($nearDay['bursts']);
         $structuring = [];
         foreach ($nearDay['counts'] as $phone => $count) {
-            if ($count > 5) {
+            if ($count > self::NEAR_LIMIT_HOLD_AFTER) {
                 $structuring[(string) $phone] = $count;
             }
         }
@@ -528,7 +538,9 @@ final class SendraTxMonitorService
             $size = 3;
         }
 
-        $pattern = $nearLimitCount > 5 ? $this->structuringScore($nearLimitCount) : 0;
+        $pattern = $nearLimitCount > self::NEAR_LIMIT_HOLD_AFTER
+            ? $this->structuringScore($nearLimitCount)
+            : 0;
         if ($pattern >= 6) {
             $reasons[] = $nearLimitCount . ' off-ramps between ₦40,000 and ₦49,999 in the last 1 day. '
                 . 'Transfers are paused for 1 day, then resume automatically.';
@@ -619,7 +631,7 @@ final class SendraTxMonitorService
 
         foreach ($destsByPhone as $phone => $dests) {
             $count = count($dests);
-            if ($count < 10) {
+            if ($count < self::MANY_DESTINATIONS_HOLD_AFTER) {
                 continue;
             }
             $add(
@@ -641,7 +653,7 @@ final class SendraTxMonitorService
 
         foreach ($phonesByDest as $dest => $phones) {
             $count = count($phones);
-            if ($count < 10) {
+            if ($count < self::MANY_PHONES_ONE_DEST_HOLD_AFTER) {
                 continue;
             }
             $label = str_starts_with($dest, 'bank:') ? 'bank account' : 'wallet';
@@ -854,7 +866,7 @@ final class SendraTxMonitorService
             $phone = (string) $row['user_phone'];
             $count = (int) $row['c'];
             $counts[$phone] = $count;
-            if ($count > 5) {
+            if ($count > self::NEAR_LIMIT_HOLD_AFTER) {
                 $bursts[$phone] = [
                     'count' => $count,
                     'key' => sha1($phone . '|' . $count . '|' . (string) $row['latest']),

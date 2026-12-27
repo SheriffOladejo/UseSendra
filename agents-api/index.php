@@ -29,6 +29,7 @@ require $root . '/config/bootstrap_env.php';
 require $root . '/config/Database.php';
 
 use App\Models\User;
+use App\Services\Agent\AgentAmount;
 use App\Services\Agent\AgentApiAuth;
 use App\Services\WhatsAppMessagingWindow;
 use App\Services\WhatsAppService;
@@ -353,9 +354,8 @@ function verifyPaid(PDO $db, string $type, string $id, string $payTo, string $pr
             return ['ok' => false, 'status' => $status, 'error' => 'Intent not completed', 'intent' => $intent];
         }
 
-        $intentAmount = number_format((float) ($intent['amount'] ?? 0), 2, '.', '');
         $intentCurrency = strtoupper((string) ($intent['currency'] ?? ''));
-        if ($intentCurrency !== 'USDC' || $intentAmount !== $price) {
+        if ($intentCurrency !== 'USDC' || !AgentAmount::equals($intent['amount'] ?? 0, $price)) {
             return ['ok' => false, 'error' => 'Intent amount/currency mismatch'];
         }
 
@@ -388,12 +388,11 @@ function verifyPaid(PDO $db, string $type, string $id, string $payTo, string $pr
         if ((string) ($pending['status'] ?? '') !== 'confirmed') {
             return ['ok' => false, 'status' => (string) ($pending['status'] ?? ''), 'error' => 'Payment not confirmed', 'pending' => $pending];
         }
-        $amt = number_format((float) ($pending['amount'] ?? 0), 2, '.', '');
         $cur = strtoupper((string) ($pending['currency'] ?? ''));
-        if ($cur !== 'USDC' || $amt !== $price) {
+        if ($cur !== 'USDC' || !AgentAmount::equals($pending['amount'] ?? 0, $price)) {
             // Fee-hop gross may exceed price; accept if meta.net_amount matches
-            $net = isset($meta['net_amount']) ? number_format((float) $meta['net_amount'], 2, '.', '') : '';
-            if ($cur !== 'USDC' || ($amt !== $price && $net !== $price)) {
+            $net = isset($meta['net_amount']) ? (string) $meta['net_amount'] : '';
+            if ($cur !== 'USDC' || (!AgentAmount::equals($pending['amount'] ?? 0, $price) && !AgentAmount::equals($net, $price))) {
                 return ['ok' => false, 'error' => 'Checkout amount mismatch'];
             }
         }

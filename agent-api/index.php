@@ -8,7 +8,7 @@ declare(strict_types=1);
  * Mirrors: https://usesendra.com/agent/api/v1/...
  */
 
-header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Methods: GET, POST, PATCH, PUT, DELETE, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Agents-Admin-Secret, X-Internal-Secret, Idempotency-Key');
 header('Access-Control-Max-Age: 86400');
 

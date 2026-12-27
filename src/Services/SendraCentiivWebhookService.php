@@ -1496,18 +1496,22 @@ final class SendraCentiivWebhookService
         WhatsAppService $wa,
         array $pendingMeta
     ): bool {
+        $orderData = [];
+        if (isset($event['data']) && is_array($event['data'])) {
+            $orderData = $event['data'];
+        } elseif (is_array($norm) && $norm !== []) {
+            $orderData = $norm;
+        } elseif (is_array($event)) {
+            $orderData = $event;
+        }
         unset($event, $norm);
+
         $meta = $pendingMeta;
         if (is_array($pendingMeta['sell_ctx'] ?? null)) {
             $meta = array_merge($pendingMeta['sell_ctx'], $pendingMeta);
         }
         if (!empty($meta['kora_disburse_reference'])) {
             error_log('CENTIIV WEBHOOK Kora: already disbursed for order ' . $orderLabel);
-
-            return true;
-        }
-        if (!empty($meta['kora_funding_tracking_id']) && !empty($meta['awaiting_kora_credit'])) {
-            error_log('CENTIIV WEBHOOK Kora: already funded awaiting credit order=' . $orderLabel);
 
             return true;
         }
@@ -1530,31 +1534,64 @@ final class SendraCentiivWebhookService
             }
         }
 
-        // Centiiv NGN pool → Kora reserved Moniepoint (grossed for 1.91% deposit when sized).
-        // Convert waits for Kora charge.success webhook (or cron balance poll) — no usleep race.
-        $transferNgn = (float) ($meta['kora_transfer_ngn'] ?? 0);
-        if ($transferNgn < 100) {
-            $netNgn = (float) ($meta['kora_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
-            if ($netNgn >= 100) {
-                $den = max(1, 10000 - SendraKoraRampService::depositFeeBps());
-                $transferNgn = round($netNgn * 10000 / $den, 2);
-            }
+        // Centiiv NGN pool → Kora reserved Moniepoint.
+        // Fund the live fulfillment amount (not quote-time gross-up). Convert waits for
+        // Kora charge.success webhook (or cron balance poll) — no usleep race.
+        $fulfillmentNgn = SendraKoraRampService::fulfillmentNgnFromCentiivOrder($orderData);
+        if ($fulfillmentNgn === null || $fulfillmentNgn < 100) {
+            $fulfillmentNgn = $this->centiiv_sendra_fulfillment_ngn_from_order($orderData);
         }
-        if ($transferNgn < 100) {
-            error_log('CENTIIV WEBHOOK Kora: missing transfer NGN order=' . $orderLabel);
+        if ($fulfillmentNgn === null || $fulfillmentNgn < 100) {
+            $stored = (float) ($meta['centiiv_fulfillment_ngn'] ?? 0);
+            $fulfillmentNgn = $stored >= 100 ? $stored : null;
+        }
+        if ($fulfillmentNgn === null || $fulfillmentNgn < 100) {
+            error_log('CENTIIV WEBHOOK Kora: missing fulfillment NGN order=' . $orderLabel);
 
             return false;
         }
-        if (!empty($meta['kora_funding_tracking_id'])) {
-            if ($pendingId !== '') {
-                $repo->mergeMeta($pendingId, [
-                    'awaiting_kora_credit' => true,
-                    'awaiting_centiiv_va_deposit' => false,
-                ]);
-            }
-            error_log('CENTIIV WEBHOOK Kora: funding already sent awaiting credit order=' . $orderLabel);
 
-            return true;
+        $priorFundAttempt = (float) ($meta['kora_funding_amount_ngn'] ?? $meta['kora_transfer_ngn'] ?? 0);
+        $priorTracking = trim((string) ($meta['kora_funding_tracking_id'] ?? ''));
+        $sizePatch = SendraKoraRampService::sizeFromActualCentiivCredit($meta, $fulfillmentNgn);
+        $transferNgn = (float) $sizePatch['kora_transfer_ngn'];
+        if ($pendingId !== '') {
+            $repo->mergeMeta($pendingId, $sizePatch);
+        }
+        $meta = array_merge($meta, $sizePatch);
+
+        if ($priorTracking !== '') {
+            $meta['kora_funding_tracking_id'] = $priorTracking;
+            $priorFund = $priorFundAttempt;
+            $avail = SendraKoraApiClient::availableBalance('NGN');
+            $needNgn = (float) ($sizePatch['kora_ngn_amount'] ?? 0);
+            $oversizeFailed = $avail + 0.5 < $needNgn
+                && $priorFund > $fulfillmentNgn + 0.5
+                && $avail < 100.0;
+            if ($oversizeFailed && $pendingId !== '') {
+                error_log(
+                    'CENTIIV WEBHOOK Kora: clearing oversize failed fund order=' . $orderLabel
+                    . ' prior=' . $priorFund . ' fulfillment=' . $fulfillmentNgn
+                );
+                $repo->mergeMeta($pendingId, [
+                    'kora_funding_tracking_id' => '',
+                    'kora_funding_error' => 'cleared_oversize_vs_fulfillment',
+                    'kora_oversize_fund_cleared_at' => gmdate('c'),
+                    'kora_oversize_fund_prior_ngn' => $priorFund,
+                    'awaiting_kora_credit' => false,
+                ]);
+                $meta['kora_funding_tracking_id'] = '';
+            } else {
+                if ($pendingId !== '') {
+                    $repo->mergeMeta($pendingId, [
+                        'awaiting_kora_credit' => true,
+                        'awaiting_centiiv_va_deposit' => false,
+                    ]);
+                }
+                error_log('CENTIIV WEBHOOK Kora: already funded awaiting credit order=' . $orderLabel);
+
+                return true;
+            }
         }
 
         $fund = SendraKoraRampService::fundKoraReservedFromCentiiv(
@@ -1583,18 +1620,21 @@ final class SendraCentiivWebhookService
             return false;
         }
         if ($pendingId !== '') {
-            $repo->mergeMeta($pendingId, [
+            $repo->mergeMeta($pendingId, array_merge($sizePatch, [
                 'kora_funding_tracking_id' => (string) ($fund['tracking_id'] ?? ''),
                 'kora_funding_amount_ngn' => $transferNgn,
                 'kora_funding_at' => gmdate('c'),
                 'awaiting_kora_credit' => true,
                 'awaiting_centiiv_va_deposit' => false,
                 'status_hint' => 'kora_awaiting_credit',
-            ]);
+                'kora_funding_error' => null,
+            ]));
         }
         error_log(
             'CENTIIV WEBHOOK Kora funded awaiting credit order=' . $orderLabel
             . ' tracking=' . (string) ($fund['tracking_id'] ?? '')
+            . ' amount=' . $transferNgn
+            . ' (fulfillment)'
         );
 
         return true;

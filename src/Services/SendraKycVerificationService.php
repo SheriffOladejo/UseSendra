@@ -841,7 +841,8 @@ final class SendraKycVerificationService
         $resume = is_array($ctx['resume'] ?? null) ? $ctx['resume'] : null;
         $requested = (float) ($ctx['requested_ngn'] ?? 0);
 
-        if ($resume !== null && $requested > 0 && $this->kyc->canTransactNgn($user, $requested)) {
+        $spent = $this->kyc->dailyNgnVolume($this->userDb($userModel), $phone);
+        if ($resume !== null && $requested > 0 && $this->kyc->canTransactNgn($user, $requested, $spent)) {
             $userModel->update($phone, ['chat_context' => json_encode($resume, JSON_UNESCAPED_UNICODE)]);
             $whatsapp->sendMessage(
                 $phone,
@@ -853,8 +854,8 @@ final class SendraKycVerificationService
 
         $userModel->update($phone, ['chat_context' => null]);
 
-        if ($resume !== null && $requested > 0 && !$this->kyc->canTransactNgn($user, $requested)) {
-            $needed = $this->kyc->requiredTierForAmount($requested);
+        if ($resume !== null && $requested > 0 && !$this->kyc->canTransactNgn($user, $requested, $spent)) {
+            $needed = $this->kyc->requiredTierForAmount($spent + $requested);
             $whatsapp->sendMessage(
                 $phone,
                 'Your tier was upgraded, but that amount still requires *'

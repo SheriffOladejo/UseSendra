@@ -13,6 +13,7 @@ final class OrderService
     public function __construct(
         private WhatsAppService $whatsapp,
         private OnrampPendingRepository $onrampPending,
+        private \PDO $db,
     ) {
     }
 
@@ -93,11 +94,12 @@ final class OrderService
     {
         $payNgn = (float) ($ctx['pay_ngn'] ?? 0);
         $kyc = new \App\Services\SendraKycService();
-        if ($payNgn > 0 && !$kyc->canTransactNgn($userRow, $payNgn)) {
+        $spent = $kyc->dailyNgnVolume($this->db, $from);
+        if ($payNgn > 0 && !$kyc->canTransactNgn($userRow, $payNgn, $spent)) {
             $retry = !empty($ctx['from_buy']) ? '*buy*' : '*polymarket*';
             $this->whatsapp->sendMessage(
                 $from,
-                "This amount is above your current Sendra KYC limit. Complete verification, then type {$retry} again."
+                "This amount is above your current Sendra KYC daily limit. Complete verification, then type {$retry} again."
             );
 
             return ['outcome' => 'complete', 'meta' => ['action' => 'polymarket_kyc_blocked']];

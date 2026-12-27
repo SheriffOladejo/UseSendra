@@ -110,19 +110,20 @@ final class SendraKoraWebhookService
             return;
         }
 
-        $repo->mergeMeta($pendingId, [
+        $avail = SendraKoraApiClient::availableBalance('NGN');
+        $creditAmt = $amount >= 100.0 ? $amount : null;
+        $sizePatch = SendraKoraRampService::sizeConvertMetaForAvailableBalance($meta, $avail, $creditAmt);
+        $meta = array_merge($meta, $sizePatch);
+        $needNgn = round((float) ($meta['kora_ngn_amount'] ?? 0), 2);
+
+        $repo->mergeMeta($pendingId, array_merge($sizePatch, [
             'kora_credit_reference' => $ref,
             'kora_credit_amount' => $amount,
             'kora_credit_currency' => $currency,
             'kora_credit_at' => gmdate('c'),
             'awaiting_kora_credit' => false,
-        ]);
+        ]));
 
-        $needNgn = (float) ($meta['kora_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
-        if ($needNgn < 1) {
-            $needNgn = (float) ($meta['kora_transfer_ngn'] ?? $meta['kora_funding_amount_ngn'] ?? 0);
-        }
-        $avail = SendraKoraApiClient::availableBalance('NGN');
         if ($needNgn >= 1 && $avail + 0.5 < $needNgn) {
             error_log(
                 'KORA WEBHOOK svc: NGN balance ' . $avail . ' < need ' . $needNgn

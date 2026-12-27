@@ -10,7 +10,7 @@ use AptosV2\Core\StepContext;
 use AptosV2\Core\StepResult;
 
 /**
- * Blocks NGN ramp flows when the user exceeds their KYC tier limit.
+ * Blocks NGN ramp flows when the user exceeds their KYC tier daily limit.
  */
 final class Gate
 {
@@ -26,11 +26,12 @@ final class Gate
         }
 
         $kyc = new SendraKycService();
-        if ($kyc->canTransactNgn($ctx->user, $ngnAmount)) {
+        $spent = $kyc->dailyNgnVolume($ctx->db(), $ctx->from);
+        if ($kyc->canTransactNgn($ctx->user, $ngnAmount, $spent)) {
             return null;
         }
 
-        $requiredTier = $kyc->requiredTierForAmount($ngnAmount);
+        $requiredTier = $kyc->requiredTierForAmount($spent + $ngnAmount);
         $targetTier = max($requiredTier, $kyc->nextTierToVerify($ctx->user));
 
         $ctx->whatsapp()->sendButtonMessage(

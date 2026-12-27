@@ -437,6 +437,16 @@ final class ExecutionService
                 $sellCtx['rate_display'] = $tmp['rate_display'] ?? null;
                 $sellCtx['fee_hint'] = $tmp['fee_hint'] ?? null;
             }
+            // Haircut indicative NGN before FX so crypto-first GHS promises survive Daya under-settle.
+            $indicativeNgn = SendraKoraRampService::applyInternationalHaircut($indicativeNgn);
+            if ($indicativeNgn < 100) {
+                $this->whatsapp->sendMessage(
+                    $from,
+                    "❌ Amount too small after {$label} fees. Try a larger crypto amount."
+                );
+
+                return StepResult::stay(['action' => 'sell_kora_net_too_small']);
+            }
             $koraQ = SendraKoraRampService::quoteNgnToDest($destCcy, $indicativeNgn);
             if (empty($koraQ['success'])) {
                 $err = (string) ($koraQ['error'] ?? 'Kora rate failed');
@@ -464,11 +474,13 @@ final class ExecutionService
             $sellCtx['kora_payout_fee_dest'] = $payoutFee;
             $sellCtx['kora_rate'] = (float) ($koraQ['rate'] ?? 0);
             $sellCtx['kora_rate_reference'] = (string) ($koraQ['rate_reference'] ?? '');
+            $sellCtx['kora_exact_dest_target'] = $netDest;
             $sellCtx['target_receive_ngn'] = $netDest;
             $sellCtx['sendra_quoted_receive_ngn'] = $netDest;
             $sellCtx['receive_ngn_display'] = number_format($netDest, $isBank ? 2 : 0, '.', ',');
             $sellCtx['sendra_requested_ngn'] = (string) round((float) $sellCtx['kora_ngn_amount'], 2);
             $sellCtx['sendra_intermediary_payout'] = '1';
+            $sellCtx['international_settle_buffer_bps'] = SendraKoraRampService::internationalSettleBufferBps();
             $feeDisp = number_format($payoutFee, $isBank ? 2 : 0, '.', ',');
             $sellCtx['fee_hint'] = trim((string) ($sellCtx['fee_hint'] ?? '') . " · {$sym}{$feeDisp} {$label} fee included");
         } else {

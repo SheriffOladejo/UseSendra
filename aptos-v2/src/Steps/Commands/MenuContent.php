@@ -21,6 +21,8 @@ final class MenuContent
             "🔄 Swap USDT ↔️ USDC — type `swap 2 USDT to USDC`\n" .
             "📥 Receive USDC/USDT — type `receive`\n" .
             "🔐 Change transaction PIN — type `change pin`\n" .
+            "🤖 AI agents (Claude / MCP) — type `agents`\n" .
+            "🔗 Pay an x402 page — paste the https link\n" .
             "❓ Help — type `/help`";
     }
 

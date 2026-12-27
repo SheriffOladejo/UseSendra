@@ -5,6 +5,7 @@ declare(strict_types=1);
 use AptosV2\Support\ChangePinIntent;
 use AptosV2\Support\GreetingMatcher;
 use AptosV2\Support\PasskeyPreference;
+use AptosV2\Support\X402PasteIntent;
 
 /**
  * Flow-entry intents (the command layer in front of the step router).
@@ -75,6 +76,28 @@ return [
         },
         'flow' => 'cmd',
         'step' => 'help',
+    ],
+
+    // ── Agent owner dashboard / keys ─────────────────────────────────────────
+    [
+        'match' => static function (string $message, string $messageLower): bool {
+            if (in_array($messageLower, ['agents', 'my agents', 'agent dashboard', '/agents'], true)) {
+                return true;
+            }
+
+            return (bool) preg_match('/^(create agent|revoke agent|agent pause)\b/i', $messageLower);
+        },
+        'flow' => 'cmd',
+        'step' => 'agents',
+    ],
+
+    // ── Owner paste of an x402 URL: always passkey ────────────────────────────
+    [
+        'match' => static function (string $message, string $messageLower): bool {
+            return X402PasteIntent::matches($message);
+        },
+        'flow' => 'cmd',
+        'step' => 'x402_paste',
     ],
 
     // ── Change transaction PIN ─────────────────────────────────────────────────

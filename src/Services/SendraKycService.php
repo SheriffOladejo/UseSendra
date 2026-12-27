@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use PDO;
+
 /**
  * Sendra NGN ramp KYC tiers and transaction limits.
  *
+ * Tier caps are both per-transaction and cumulative per calendar day (Africa/Lagos):
  * Tier 0 (free): below ₦50,000
  * Tier 1: ₦50,000 – ₦200,000 (NIN + full name)
  * Tier 2: ₦201,000 – ₦2,000,000 (Tier 1 + BVN + liveness)
@@ -19,7 +22,7 @@ final class SendraKycService
     public const TIER_NIN = 2;
     public const TIER_ADDRESS = 3;
 
-    /** @var array<int, float> Max NGN per transaction by tier. */
+    /** @var array<int, float> Max NGN per transaction / per day by tier. */
     private const TIER_MAX_NGN = [
         self::TIER_FREE => 49_999.0,
         self::TIER_BVN => 200_000.0,
@@ -80,18 +83,64 @@ final class SendraKycService
     }
 
     /**
+     * Confirmed + in-flight NGN buy/sell volume since midnight Africa/Lagos.
+     */
+    public function dailyNgnVolume(PDO $db, string $phone): float
+    {
+        $phone = preg_replace('/\D+/', '', trim($phone)) ?? '';
+        if ($phone === '') {
+            return 0.0;
+        }
+
+        $start = (new \DateTimeImmutable('now', new \DateTimeZone('Africa/Lagos')))
+            ->setTime(0, 0, 0)
+            ->setTimezone(new \DateTimeZone(date_default_timezone_get() ?: 'UTC'))
+            ->format('Y-m-d H:i:s');
+
+        try {
+            $stmt = $db->prepare(
+                "SELECT human_description, amount, currency, tx_type
+                 FROM pending_transactions
+                 WHERE user_phone = :phone
+                   AND status IN ('pending', 'confirmed')
+                   AND created_at >= :start
+                   AND tx_type NOT LIKE 'transfer%'
+                   AND tx_type NOT LIKE 'wallet_migration%'
+                   AND (
+                        tx_type LIKE '%onramp%'
+                     OR tx_type LIKE '%offramp%'
+                     OR tx_type LIKE '%deposit%'
+                     OR tx_type LIKE '%ramp%'
+                   )"
+            );
+            $stmt->execute(['phone' => $phone, 'start' => $start]);
+        } catch (\Throwable $e) {
+            error_log('SendraKyc dailyNgnVolume failed: ' . $e->getMessage());
+
+            return 0.0;
+        }
+
+        $total = 0.0;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $total += $this->ngnAmountFromPendingRow($row);
+        }
+
+        return round($total, 2);
+    }
+
+    /**
      * @param array<string, mixed> $userRow
      */
-    public function canTransactNgn(array $userRow, float $ngnAmount): bool
+    public function canTransactNgn(array $userRow, float $ngnAmount, float $alreadySpentToday = 0.0): bool
     {
         if ($ngnAmount <= 0) {
             return true;
         }
 
-        $userTier = $this->getUserTier($userRow);
-        $required = $this->requiredTierForAmount($ngnAmount);
+        $max = $this->maxNgnForTier($this->getUserTier($userRow));
+        $spent = max(0.0, $alreadySpentToday);
 
-        return $userTier >= $required;
+        return ($spent + $ngnAmount) <= $max;
     }
 
     /**
@@ -128,7 +177,7 @@ final class SendraKycService
         $body .= "\n\nWe only use your information for verification; we do not store your full BVN or NIN (last 4 digits only).\n";
         $body .= "For Tier 1, your NIN phone should match your Sendra WhatsApp number (or complete a live selfie if it does not).\n";
         $body .= "Would you like to start verification now?\n\n";
-        $body .= "_After *{$tierName}* is approved you can transact up to ₦{$maxAfter} per transaction._";
+        $body .= "_After *{$tierName}* is approved you can transact up to ₦{$maxAfter} per day._";
 
         return $body;
     }
@@ -139,7 +188,7 @@ final class SendraKycService
         $max = number_format($this->maxNgnForTier($tier), 0, '.', ',');
 
         return "━━━━━━━━━━━━━━━━━━━━\n"
-            . "✅ Your *{$label}* verification is complete! You can now transact up to *₦{$max}* per transaction.";
+            . "✅ Your *{$label}* verification is complete! You can now transact up to *₦{$max}* per day.";
     }
 
     public function tierRequirementsText(int $tier): string
@@ -162,9 +211,64 @@ final class SendraKycService
             default => '₦0',
         };
 
-        return "- Naira deposits/withdrawals from {$min} to ₦{$max} per transaction.\n"
+        return "- Naira deposits/withdrawals from {$min} to ₦{$max} per day (total).\n"
             . "- Unlimited USDC/USDT deposits/withdrawals\n"
             . '- Unlimited account balance.';
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private function ngnAmountFromPendingRow(array $row): float
+    {
+        $meta = [];
+        $raw = $row['human_description'] ?? null;
+        if (is_string($raw) && $raw !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                $meta = $decoded;
+            }
+        }
+
+        $fiat = strtoupper(trim((string) ($meta['fiat'] ?? '')));
+        $candidates = [
+            $this->metaNumber($meta, 'pay_ngn'),
+            $this->metaNumber($meta, 'instruct_ngn'),
+            $this->metaNumber($meta, 'centiiv_va_pay_ngn'),
+            $this->metaNumber($meta, 'boundlesspay_ngn_amount'),
+            $this->metaNumber($meta, 'sendra_quoted_receive_ngn'),
+            $this->metaNumber($meta, 'amount_ngn'),
+        ];
+
+        // target_receive_ngn is destination fiat for MoMo rails (GHS/XOF/…); only count when NGN.
+        if ($fiat === '' || $fiat === 'NGN') {
+            $candidates[] = $this->metaNumber($meta, 'target_receive_ngn');
+        }
+
+        if (strtoupper((string) ($row['currency'] ?? '')) === 'NGN') {
+            $candidates[] = (float) ($row['amount'] ?? 0);
+        }
+
+        $ngn = 0.0;
+        foreach ($candidates as $value) {
+            if ($value > $ngn) {
+                $ngn = $value;
+            }
+        }
+
+        return $ngn > 0 ? $ngn : 0.0;
+    }
+
+    /**
+     * @param array<string, mixed> $meta
+     */
+    private function metaNumber(array $meta, string $key): float
+    {
+        if (!isset($meta[$key]) || !is_numeric($meta[$key])) {
+            return 0.0;
+        }
+
+        return max(0.0, (float) $meta[$key]);
     }
 
     /**

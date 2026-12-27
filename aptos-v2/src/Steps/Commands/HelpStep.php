@@ -30,6 +30,8 @@ final class HelpStep extends AbstractStep
             "🔐 *Change PIN* — `change pin`\n" .
             "🔑 *Opt in passkey* — `opt in passkey` (one Face ID → Aptos, Stellar & Arc)\n" .
             "🔓 *Opt out passkey* — `opt out passkey` (back to custodial PIN)\n" .
+            "🤖 *AI agents* — `agents` (dashboard) · `create agent Claude` · `revoke agent Claude`\n" .
+            "🔗 *Pay an x402 link* — paste the https URL. Sendra asks for your passkey, then shows the unlocked page.\n" .
             "❌ *Cancel pending tx* — `cancel`\n" .
             "📋 *Main menu* — `menu`\n\n" .
             "PINs are entered on our secure web page — never type your PIN in this chat.\n\n" .

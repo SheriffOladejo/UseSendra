@@ -11,6 +11,12 @@ final class PhoneNormalizer
 {
     public static function normalize(string $phone): string
     {
+        // Drop WhatsApp/iOS bidi marks before digit extraction.
+        $phone = preg_replace(
+            '/[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}\x{2066}-\x{2069}\x{FEFF}\x{00A0}]/u',
+            '',
+            $phone
+        ) ?? $phone;
         $digits = preg_replace('/\D/', '', $phone);
 
         if (strlen($digits) === 11 && $digits[0] === '0') {

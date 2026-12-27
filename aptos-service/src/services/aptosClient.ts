@@ -21,7 +21,9 @@ function resolveFullnodeUrl(): string | undefined {
 }
 
 const fullnodeUrl = resolveFullnodeUrl();
-const apiKey = (process.env.APTOS_NODE_API_KEY || '').trim();
+const forceAnonymous =
+  /^(1|true|yes)$/i.test((process.env.APTOS_FORCE_ANONYMOUS_FULLNODE || '').trim());
+const apiKey = forceAnonymous ? '' : (process.env.APTOS_NODE_API_KEY || '').trim();
 const geomiOrigin = (process.env.APTOS_GEOMI_ORIGIN || 'https://coinectra.stipendly.app').trim();
 
 function buildAptosAuthConfig(): { clientConfig?: { API_KEY: string; HEADERS?: Record<string, string> }; fullnodeConfig?: { API_KEY: string; HEADERS?: Record<string, string> } } {
@@ -63,6 +65,8 @@ const fullnodeLabel =
     ? `custom fullnode (APTOS_FULLNODE_URL)`
     : apiKey !== ''
       ? 'Aptos Labs fullnode (Geomi API key set)'
-      : 'anonymous Aptos Labs fullnode (rate limits apply — set APTOS_NODE_API_KEY)';
+      : forceAnonymous
+        ? 'anonymous Aptos Labs fullnode (APTOS_FORCE_ANONYMOUS_FULLNODE — Geomi key bypassed)'
+        : 'anonymous Aptos Labs fullnode (rate limits apply — set APTOS_NODE_API_KEY)';
 
 console.log(`[AptosClient] Connected to ${networkName} via ${fullnodeLabel}`);

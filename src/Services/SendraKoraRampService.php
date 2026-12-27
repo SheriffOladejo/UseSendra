@@ -619,10 +619,14 @@ final class SendraKoraRampService
             return $sized;
         }
 
-        $ngnOnKora = round((float) ($sized['ngn_amount'] ?? 0), 2);
-        if ($ngnOnKora < 100) {
+        $ngnOnKoraBase = round((float) ($sized['ngn_amount'] ?? 0), 2);
+        if ($ngnOnKoraBase < 100) {
             return ['success' => false, 'error' => 'NGN amount too small'];
         }
+
+        // Pad NGN-on-Kora so Daya/Centiiv under-settlement still covers exact dest.
+        $settleBufferBps = self::internationalSettleBufferBps();
+        $ngnOnKora = self::applyInternationalPad($ngnOnKoraBase);
 
         $denDeposit = max(1, 10000 - $depositBps);
         $transferToKora = round($ngnOnKora * 10000 / $denDeposit, 2);
@@ -639,6 +643,7 @@ final class SendraKoraRampService
             'kora_payout_fee_dest' => $payoutFeeDest,
             'dest_currency' => $destCurrency,
             'ngn_on_kora' => $ngnOnKora,
+            'ngn_on_kora_base' => $ngnOnKoraBase,
             'transfer_to_kora_ngn' => $transferToKora,
             'centiiv_disburse_fee_ngn' => $centiivFee,
             'deposit_fee_ngn' => $depositFeeNgn,
@@ -650,6 +655,7 @@ final class SendraKoraRampService
             'momo_fee_bps' => $fallbackBps,
             'deposit_fee_bps' => $depositBps,
             'sendra_fee_bps' => $sendraBps,
+            'international_settle_buffer_bps' => $settleBufferBps,
             // Centiiv NGN VA collection: API quotes fees=0; any cost is FX spread on NGN→USDC.
             'centiiv_collection_fee_ngn' => 0.0,
         ];
@@ -674,6 +680,250 @@ final class SendraKoraRampService
     }
 
     /**
+     * Read Centiiv OFFRAMP fulfillment NGN (what actually landed in the pool).
+     *
+     * @param array<string, mixed> $orderData GET /requests/{id} data (or webhook data)
+     */
+    public static function fulfillmentNgnFromCentiivOrder(array $orderData): ?float
+    {
+        $best = null;
+        foreach ($orderData['fulfillments'] ?? [] as $f) {
+            if (!is_array($f)) {
+                continue;
+            }
+            $amt = $f['amount'] ?? $f['payoutAmount'] ?? $f['payout_amount'] ?? null;
+            if ($amt === null || !is_numeric($amt)) {
+                continue;
+            }
+            $v = (float) $amt;
+            // Ignore tiny placeholder amounts Centiiv sometimes emits before real NGN fulfilment.
+            if ($v >= 100.0 && ($best === null || $v > $best)) {
+                $best = $v;
+            }
+        }
+        if ($best !== null) {
+            return round($best, 2);
+        }
+        foreach ($orderData['fulfillments'] ?? [] as $f) {
+            if (!is_array($f)) {
+                continue;
+            }
+            $amt = $f['amount'] ?? null;
+            if ($amt !== null && is_numeric($amt) && (float) $amt > 0) {
+                return round((float) $amt, 2);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Extra BPS withheld when estimating what Centiiv actually credits onto Kora.
+     * Flat disburse fee alone under-predicts (observed ~₦350 short on ~₦22k sends).
+     */
+    public static function centiivToKoraExtraShortfallBps(): int
+    {
+        $raw = trim((string) (
+            $_ENV['SENDRA_CENTIIV_TO_KORA_EXTRA_SHORTFALL_BPS']
+            ?? getenv('SENDRA_CENTIIV_TO_KORA_EXTRA_SHORTFALL_BPS')
+            ?: '120'
+        ));
+
+        return max(0, min(500, is_numeric($raw) ? (int) $raw : 120));
+    }
+
+    /**
+     * International settle buffer (BPS) for exact GHS/KES/… MoMo/bank.
+     *
+     * Covers Daya/Centiiv USDC→NGN under-settle plus Centiiv→Kora wire cut.
+     * Live exact-GHS (GH₵202) had ~₦2.5k leftover at 6.5%; 5% (500 bps) is enough
+     * for observed 3.5% GHS / 4.7% NGN misses without oversizing as aggressively.
+     */
+    public static function internationalSettleBufferBps(): int
+    {
+        $raw = trim((string) (
+            $_ENV['SENDRA_KORA_INTERNATIONAL_SETTLE_BUFFER_BPS']
+            ?? getenv('SENDRA_KORA_INTERNATIONAL_SETTLE_BUFFER_BPS')
+            ?: '500'
+        ));
+
+        return max(0, min(1500, is_numeric($raw) ? (int) $raw : 500));
+    }
+
+    /** Apply settle buffer as a haircut (crypto-first promises). */
+    public static function applyInternationalHaircut(float $amount): float
+    {
+        $bps = self::internationalSettleBufferBps();
+        if ($amount <= 0 || $bps <= 0) {
+            return round(max(0.0, $amount), 2);
+        }
+
+        return round($amount * (10000 - $bps) / 10000, 2);
+    }
+
+    /** Apply settle buffer as a pad (fiat-first funding). */
+    public static function applyInternationalPad(float $amount): float
+    {
+        $bps = self::internationalSettleBufferBps();
+        if ($amount <= 0 || $bps <= 0) {
+            return round(max(0.0, $amount), 2);
+        }
+
+        return round($amount * (10000 + $bps) / 10000, 2);
+    }
+
+    /**
+     * Expected NGN that lands on Kora after Centiiv→bank wire fees (before convert).
+     * Centiiv deducts fees from the send amount — Kora must not be assumed to receive 100%.
+     */
+    public static function expectedKoraCreditFromCentiivSend(float $sendNgn): float
+    {
+        $sendNgn = round(max(0.0, $sendNgn), 2);
+        if ($sendNgn < 1) {
+            return 0.0;
+        }
+        $flat = SendraCentiivRampService::intermediaryBankDisburseFeeNgn($sendNgn);
+        $extra = round($sendNgn * self::centiivToKoraExtraShortfallBps() / 10000, 2);
+
+        return round(max(0.0, $sendNgn - $flat - $extra), 2);
+    }
+
+    /**
+     * Size Centiiv→Kora fund from actual pool credit (not quote-time gross-up).
+     *
+     * Sends the full fulfillment NGN to Kora, but sizes convert need from the *expected*
+     * post-wire credit (Centiiv fee + shortfall buffer), then Kora deposit BPS.
+     * Remembers exact dest target for balance-poll restore when funds cover it.
+     *
+     * @param array<string, mixed> $meta
+     * @return array<string, mixed> meta patch
+     */
+    public static function sizeFromActualCentiivCredit(array $meta, float $fulfillmentNgn): array
+    {
+        if (is_array($meta['sell_ctx'] ?? null)) {
+            $meta = array_merge($meta['sell_ctx'], $meta);
+        }
+
+        $fulfillmentNgn = round(max(0.0, $fulfillmentNgn), 2);
+        $transferNgn = $fulfillmentNgn;
+        $expectedCredit = self::expectedKoraCreditFromCentiivSend($transferNgn);
+        $den = max(1, 10000 - self::depositFeeBps());
+        // Convertible NGN after reserved-VA deposit fee on what we expect to land.
+        $netNgn = round($expectedCredit * $den / 10000, 2);
+
+        $exactDest = (float) ($meta['kora_dest_amount'] ?? $meta['target_receive_ngn'] ?? 0);
+        if ($exactDest < 0.5 && isset($meta['kora_exact_dest_target']) && is_numeric($meta['kora_exact_dest_target'])) {
+            $exactDest = (float) $meta['kora_exact_dest_target'];
+        }
+
+        $patch = [
+            'centiiv_fulfillment_ngn' => $fulfillmentNgn,
+            'kora_transfer_ngn' => $transferNgn,
+            'kora_funding_amount_ngn' => $transferNgn,
+            'kora_expected_credit_ngn' => $expectedCredit,
+            'kora_wire_fee_estimate_ngn' => round(max(0.0, $transferNgn - $expectedCredit), 2),
+            'kora_ngn_amount' => $netNgn,
+            'sendra_requested_ngn' => (string) $netNgn,
+            'kora_deposit_fee_ngn' => round(max(0.0, $expectedCredit - $netNgn), 2),
+            // Remember exact GHS/… target; active dest cleared until balance poll confirms cover.
+            'kora_exact_dest_target' => $exactDest >= 0.5 ? $exactDest : null,
+            'kora_dest_amount' => 0,
+            'kora_dest_gross' => 0,
+            'kora_payout_fee_dest' => 0,
+            'target_receive_ngn' => 0,
+            'sendra_quoted_receive_ngn' => 0,
+            'receive_ngn_display' => null,
+            'kora_sized_from_fulfillment_at' => gmdate('c'),
+        ];
+
+        return $patch;
+    }
+
+    /**
+     * Re-size convert meta from live Kora NGN balance (and optional charge credit).
+     * Restores exact dest when balance covers target+fee; otherwise crypto-first net payout.
+     *
+     * @param array<string, mixed> $meta
+     * @return array<string, mixed> meta patch to merge before convertAndDisburseFromMeta
+     */
+    public static function sizeConvertMetaForAvailableBalance(
+        array $meta,
+        float $availNgn,
+        ?float $creditAmount = null
+    ): array {
+        if (is_array($meta['sell_ctx'] ?? null)) {
+            $sellCtx = $meta['sell_ctx'];
+            $meta = array_merge($sellCtx, $meta);
+        } else {
+            $sellCtx = [];
+        }
+
+        $availNgn = round(max(0.0, $availNgn), 2);
+        $usable = $availNgn;
+        if ($creditAmount !== null && $creditAmount >= 100.0) {
+            // Don't spend unrelated leftover beyond this credit (+ small slack).
+            $usable = min($availNgn, round($creditAmount + 25.0, 2));
+        }
+        if ($usable < 100.0) {
+            return [
+                'kora_ngn_amount' => $usable,
+                'kora_balance_used_ngn' => $usable,
+                'kora_sized_from_balance_at' => gmdate('c'),
+            ];
+        }
+
+        $destCcy = strtoupper(trim((string) ($meta['kora_dest_currency'] ?? $meta['fiat'] ?? '')));
+        $exactDest = (float) ($meta['kora_exact_dest_target'] ?? 0);
+        if ($exactDest < 0.5) {
+            $exactDest = (float) ($sellCtx['kora_dest_amount'] ?? $sellCtx['target_receive_ngn'] ?? 0);
+        }
+        $payoutType = strtolower(trim((string) ($meta['kora_payout_type'] ?? '')));
+        if ($payoutType === '') {
+            $payoutType = trim((string) ($meta['kora_operator_slug'] ?? '')) !== '' ? 'mobile_money' : 'mobile_money';
+        }
+        $typeNorm = ($payoutType === 'bank_account' || $payoutType === 'bank') ? 'bank_account' : 'mobile_money';
+
+        if ($exactDest >= 0.5 && $destCcy !== '') {
+            $gross = self::destGrossForTarget($destCcy, $exactDest, $typeNorm);
+            $est = self::estimateNgnForDestPayout($destCcy, $gross);
+            $need = round((float) ($est['ngn_amount'] ?? 0), 2);
+            if ($need >= 100.0 && $usable + 0.5 >= $need) {
+                $fee = self::payoutFeeDest($destCcy, $typeNorm, $exactDest);
+
+                return [
+                    'kora_ngn_amount' => $need,
+                    'sendra_requested_ngn' => (string) $need,
+                    'kora_dest_amount' => $exactDest,
+                    'kora_dest_gross' => $gross,
+                    'kora_payout_fee_dest' => $fee,
+                    'target_receive_ngn' => $exactDest,
+                    'kora_exact_dest_target' => $exactDest,
+                    'kora_rate' => (float) ($est['rate'] ?? $meta['kora_rate'] ?? 0),
+                    'kora_rate_reference' => (string) ($est['rate_reference'] ?? $meta['kora_rate_reference'] ?? ''),
+                    'kora_balance_used_ngn' => $usable,
+                    'kora_sized_from_balance_at' => gmdate('c'),
+                    'kora_exact_dest_restored' => true,
+                ];
+            }
+        }
+
+        // Proportional: convert usable NGN, pay recipient net of Kora payout fee.
+        return [
+            'kora_ngn_amount' => $usable,
+            'sendra_requested_ngn' => (string) $usable,
+            'kora_dest_amount' => 0,
+            'kora_dest_gross' => 0,
+            'kora_payout_fee_dest' => 0,
+            'target_receive_ngn' => 0,
+            'sendra_quoted_receive_ngn' => 0,
+            'receive_ngn_display' => null,
+            'kora_balance_used_ngn' => $usable,
+            'kora_sized_from_balance_at' => gmdate('c'),
+            'kora_exact_dest_restored' => false,
+        ];
+    }
+
+    /**
      * After NGN lands in Sendra's Centiiv pool (Daya/Centiiv), fund Kora + convert/disburse MoMo/bank.
      *
      * @param array<string, mixed> $meta pending sell meta (kora_* fields)
@@ -684,6 +934,7 @@ final class SendraKoraRampService
      *   ngn_amount?: float,
      *   funding_tracking_id?: string,
      *   funding_amount_ngn?: float,
+     *   meta_patch?: array<string, mixed>,
      *   error?: string,
      *   raw?: mixed
      * }
@@ -696,19 +947,16 @@ final class SendraKoraRampService
 
         $transferNgn = (float) ($meta['kora_transfer_ngn'] ?? 0);
         $netNgn = (float) ($meta['kora_ngn_amount'] ?? $meta['sendra_requested_ngn'] ?? 0);
-        if ($transferNgn < 100 && $netNgn >= 100) {
+        $patch = [];
+        if ($poolNgnAvailable >= 100) {
+            // Always fund what Centiiv/Daya actually credited — never the quote-time gross-up.
+            $patch = self::sizeFromActualCentiivCredit($meta, $poolNgnAvailable);
+            $meta = array_merge($meta, $patch);
+            $transferNgn = (float) $patch['kora_transfer_ngn'];
+            $netNgn = (float) $patch['kora_ngn_amount'];
+        } elseif ($transferNgn < 100 && $netNgn >= 100) {
             $den = max(1, 10000 - self::depositFeeBps());
             $transferNgn = round($netNgn * 10000 / $den, 2);
-        }
-        if ($poolNgnAvailable >= 100) {
-            // Never try to pull more than Daya/Centiiv actually credited to the pool.
-            $transferNgn = min($transferNgn > 0 ? $transferNgn : $poolNgnAvailable, round($poolNgnAvailable, 2));
-            $den = max(1, 10000 - self::depositFeeBps());
-            $netNgn = round($transferNgn * $den / 10000, 2);
-            $meta['kora_transfer_ngn'] = $transferNgn;
-            $meta['kora_ngn_amount'] = $netNgn;
-            $meta['sendra_requested_ngn'] = (string) $netNgn;
-            // Keep kora_dest_amount / target_receive_ngn — convertAndDisburse fails closed if short of target+fee.
         }
         if ($transferNgn < 100 || $netNgn < 100) {
             return ['success' => false, 'error' => 'Kora funding amount too small'];
@@ -738,6 +986,7 @@ final class SendraKoraRampService
                 'success' => false,
                 'error' => (string) ($fund['error'] ?? 'Centiiv→Kora funding failed'),
                 'raw' => $fund,
+                'meta_patch' => $patch,
             ];
         }
 
@@ -748,7 +997,167 @@ final class SendraKoraRampService
             'funding_tracking_id' => (string) ($fund['tracking_id'] ?? $tracking),
             'funding_amount_ngn' => $transferNgn,
             'ngn_amount' => $netNgn,
+            'meta_patch' => $patch,
         ];
+    }
+
+    /**
+     * Balance-poll fallback when Kora charge.success webhooks are missing/late.
+     * Resizes convert need from live Kora NGN (exact dest restored when covered).
+     *
+     * @return array{scanned: int, converted: int, deferred: int, errors: int}
+     */
+    public static function progressAwaitingKoraCredits(\PDO $db): array
+    {
+        $stats = ['scanned' => 0, 'converted' => 0, 'deferred' => 0, 'errors' => 0];
+        if (!self::isConfigured()) {
+            return $stats;
+        }
+
+        try {
+            $stmt = $db->query(
+                "SELECT id, user_phone, human_description, created_at
+                 FROM pending_transactions
+                 WHERE status IN ('confirmed', 'pending')
+                   AND created_at >= DATE_SUB(NOW(), INTERVAL 3 DAY)
+                   AND human_description LIKE '%kora_funding_tracking_id%'
+                   AND (
+                        human_description LIKE '%\"awaiting_kora_credit\":true%'
+                     OR human_description LIKE '%\"awaiting_kora_credit\": true%'
+                     OR human_description LIKE '%kora_awaiting_credit%'
+                   )
+                   AND human_description NOT LIKE '%\"kora_disburse_reference\":\"%'
+                   AND human_description NOT LIKE '%\"kora_disburse_reference\": \"%'
+                 ORDER BY created_at ASC
+                 LIMIT 20"
+            );
+            $rows = $stmt ? $stmt->fetchAll(\PDO::FETCH_ASSOC) : [];
+        } catch (\Throwable $e) {
+            error_log('Kora credit poll query failed: ' . $e->getMessage());
+
+            return $stats;
+        }
+
+        if ($rows === []) {
+            return $stats;
+        }
+
+        $avail = SendraKoraApiClient::availableBalance('NGN');
+        $repo = new \AptosV2\Persistence\PendingTransactionRepository($db);
+
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $stats['scanned']++;
+            $pendingId = (string) ($row['id'] ?? '');
+            if ($pendingId === '') {
+                continue;
+            }
+
+            $rawMeta = json_decode((string) ($row['human_description'] ?? ''), true);
+            if (!is_array($rawMeta)) {
+                continue;
+            }
+            $meta = is_array($rawMeta['sell_ctx'] ?? null)
+                ? array_merge($rawMeta['sell_ctx'], $rawMeta)
+                : $rawMeta;
+
+            if (!empty($meta['kora_disburse_reference'])) {
+                continue;
+            }
+            if (trim((string) ($meta['kora_funding_tracking_id'] ?? '')) === '') {
+                continue;
+            }
+            if (empty($meta['awaiting_kora_credit']) && ($meta['status_hint'] ?? '') !== 'kora_awaiting_credit') {
+                continue;
+            }
+
+            $fundedAt = strtotime((string) ($meta['kora_funding_at'] ?? '')) ?: 0;
+            // Give Centiiv→Moniepoint a moment before treating balance as authoritative.
+            if ($fundedAt > 0 && (time() - $fundedAt) < 45) {
+                $stats['deferred']++;
+                continue;
+            }
+
+            $expectedCredit = (float) ($meta['kora_expected_credit_ngn'] ?? 0);
+            if ($expectedCredit < 100.0) {
+                $send = (float) ($meta['kora_funding_amount_ngn'] ?? $meta['kora_transfer_ngn'] ?? 0);
+                $expectedCredit = self::expectedKoraCreditFromCentiivSend($send);
+            }
+            $creditHint = $expectedCredit >= 100.0 ? $expectedCredit : null;
+            $sizePatch = self::sizeConvertMetaForAvailableBalance($meta, $avail, $creditHint);
+            $need = round((float) ($sizePatch['kora_ngn_amount'] ?? 0), 2);
+            if ($need < 100.0 || $avail + 0.5 < $need) {
+                $repo->mergeMeta($pendingId, array_merge($sizePatch, [
+                    'awaiting_kora_credit' => true,
+                    'kora_balance_poll_ngn' => $avail,
+                    'kora_balance_poll_at' => gmdate('c'),
+                    'kora_convert_deferred' => 'insufficient_balance',
+                ]));
+                $stats['deferred']++;
+                error_log(
+                    'Kora credit poll: deferred pending=' . $pendingId
+                    . ' avail=' . $avail . ' need=' . $need
+                );
+                continue;
+            }
+
+            $claim = $db->prepare(
+                "UPDATE pending_transactions
+                 SET human_description = JSON_SET(
+                    COALESCE(NULLIF(human_description, ''), '{}'),
+                    '$.kora_disburse_started', true,
+                    '$.kora_disburse_started_at', ?
+                 )
+                 WHERE id = ?
+                   AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(human_description, '$.kora_disburse_reference')), '') = ''
+                   AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(human_description, '$.kora_disburse_started')), '') <> 'true'"
+            );
+            $claim->execute([gmdate('c'), $pendingId]);
+            if ($claim->rowCount() < 1) {
+                $stats['deferred']++;
+                continue;
+            }
+
+            $repo->mergeMeta($pendingId, $sizePatch);
+            $meta = array_merge($meta, $sizePatch);
+            $result = self::convertAndDisburseFromMeta($meta);
+            if (empty($result['success'])) {
+                $err = (string) ($result['error'] ?? 'Kora convert/disburse failed');
+                error_log('Kora credit poll: convert failed pending=' . $pendingId . ' err=' . $err);
+                $repo->mergeMeta($pendingId, [
+                    'kora_disburse_error' => $err,
+                    'kora_disburse_failed_at' => gmdate('c'),
+                    'kora_disburse_started' => false,
+                    'awaiting_kora_credit' => true,
+                ]);
+                $stats['errors']++;
+                continue;
+            }
+
+            $xferRef = (string) ($result['transfer_reference'] ?? '');
+            $destAmt = (float) ($result['dest_amount'] ?? 0);
+            $repo->mergeMeta($pendingId, [
+                'kora_disburse_reference' => $xferRef,
+                'kora_disburse_dest_amount' => $destAmt,
+                'kora_disburse_status' => 'submitted',
+                'kora_disburse_submitted_at' => gmdate('c'),
+                'status_hint' => 'kora_submitted',
+                'awaiting_kora_credit' => false,
+                'kora_disburse_error' => null,
+                'kora_convert_deferred' => null,
+            ]);
+            $stats['converted']++;
+            // After a successful convert, refresh avail for subsequent rows in this tick.
+            $avail = max(0.0, $avail - $need);
+            error_log(
+                'Kora credit poll: convert+disburse submitted pending=' . $pendingId
+                . ' ref=' . $xferRef . ' dest=' . $destAmt
+            );
+        }
+
+        return $stats;
     }
 
     /**

@@ -66,6 +66,17 @@ final class StellarServiceClient
     }
 
     /**
+     * Operator G classic payment (with optional memo). Hop-2 for passkey memo sends.
+     *
+     * @param array<string, mixed> $payload
+     * @return array<string, mixed>
+     */
+    public function classicPayment(array $payload, int $timeoutSeconds = 60): array
+    {
+        return $this->postJson($this->baseUrl() . '/transactions/classic-payment', $payload, $timeoutSeconds);
+    }
+
+    /**
      * Operator G fee-sponsors a pre-authorized Soroban call (OZ passkey kit).
      * $func / $auth are base64 XDR strings from smart-account-kit RelayerClient.
      *
@@ -79,6 +90,28 @@ final class StellarServiceClient
             ['func' => $func, 'auth' => $auth],
             $timeoutSeconds
         );
+    }
+
+    /**
+     * Unsigned Stellar x402 transfer XDR. Does not submit.
+     *
+     * @param array<string, mixed> $payload
+     * @return array<string, mixed>
+     */
+    public function x402Prepare(array $payload, int $timeoutSeconds = 45): array
+    {
+        return $this->postJson($this->baseUrl() . '/transactions/x402-prepare', $payload, $timeoutSeconds);
+    }
+
+    /**
+     * Sign Stellar x402 auth entries with a custodial Simple Account. Does not submit.
+     *
+     * @param array<string, mixed> $payload
+     * @return array<string, mixed>
+     */
+    public function x402Sign(array $payload, int $timeoutSeconds = 60): array
+    {
+        return $this->postJson($this->baseUrl() . '/transactions/x402-sign', $payload, $timeoutSeconds);
     }
 
     /**

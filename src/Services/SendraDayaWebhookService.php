@@ -462,14 +462,16 @@ final class SendraDayaWebhookService
         }
 
         // Fund only — convert waits for Kora charge.success / cron balance poll; receipt on transfer.success.
+        // Persist size patch so convert need is expected post-wire credit (not quote-time gross-up).
         if ($pendingId !== '') {
-            $repo->mergeMeta($pendingId, [
+            $sizePatch = is_array($result['meta_patch'] ?? null) ? $result['meta_patch'] : [];
+            $repo->mergeMeta($pendingId, array_merge($sizePatch, [
                 'kora_funding_tracking_id' => (string) ($result['funding_tracking_id'] ?? ''),
                 'kora_funding_amount_ngn' => (float) ($result['funding_amount_ngn'] ?? 0),
                 'kora_funding_at' => gmdate('c'),
                 'awaiting_kora_credit' => true,
                 'status_hint' => 'kora_awaiting_credit',
-            ]);
+            ]));
         }
         error_log(
             'Sendra Daya Kora funded awaiting credit pending=' . $pendingId

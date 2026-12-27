@@ -14,6 +14,8 @@ use AptosV2\Steps\Commands\CreateArcStep;
 use AptosV2\Steps\Commands\CreateStellarStep;
 use AptosV2\Steps\Commands\OptInPasskeyStep;
 use AptosV2\Steps\Commands\OptOutPasskeyStep;
+use AptosV2\Steps\Commands\AgentOwnerStep;
+use AptosV2\Steps\Commands\X402PasteStep;
 use AptosV2\Steps\Onboard\CreateAccountStep as OnboardCreateAccountStep;
 use AptosV2\Steps\Onboard\WelcomeStep as OnboardWelcomeStep;
 use AptosV2\Steps\Deposit\AmountStep as DepositAmountStep;
@@ -73,6 +75,8 @@ return [
     'cmd:create_arc' => CreateArcStep::class,
     'cmd:opt_in_passkey' => OptInPasskeyStep::class,
     'cmd:opt_out_passkey' => OptOutPasskeyStep::class,
+    'cmd:agents' => AgentOwnerStep::class,
+    'cmd:x402_paste' => X402PasteStep::class,
 
     // ── Onboarding (unregistered users) ───────────────────────────────────────
     'onboard:welcome' => OnboardWelcomeStep::class,

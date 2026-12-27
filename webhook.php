@@ -68,7 +68,20 @@ $useAptosV2Kernel = $incomingPhoneNumberId === $SENDRA_APTOS_PHONE_ID
     || ($incomingPhoneNumberId === $SENDRA_LOGISTICS_PHONE_ID
         && in_array(strtolower((string) $aptosV2OnLogistics), ['1', 'true', 'yes', 'on'], true));
 
-if ($incomingPhoneNumberId === $SENDRA_LOGISTICS_PHONE_ID && !$useAptosV2Kernel) {
+// ChatFiber hackathon: temporarily route logistics WhatsApp number to Fiber testnet bot.
+// Rollback: set FIBER_HACKATHON_ON_LOGISTICS=0 in wallet/.env (and fiber-chat/.env) then reload php-fpm.
+$fiberHackathonFlag = ($_ENV['FIBER_HACKATHON_ON_LOGISTICS'] ?? getenv('FIBER_HACKATHON_ON_LOGISTICS')) ?: '0';
+$useFiberHackathon = $incomingPhoneNumberId === $SENDRA_LOGISTICS_PHONE_ID
+    && in_array(strtolower((string) $fiberHackathonFlag), ['1', 'true', 'yes', 'on'], true)
+    && !$useAptosV2Kernel;
+
+if ($useFiberHackathon) {
+    require_once '/var/www/sendra/fiber-chat/php/FiberSidecarClient.php';
+    require_once '/var/www/sendra/fiber-chat/php/ChatFiberKernel.php';
+    $authController = new LogisticsAuthController($db, $whatsappService);
+    $messageController = \ChatFiber\ChatFiberKernel::fromEnv($whatsappService);
+    error_log('WEBHOOK: ChatFiber hackathon mode ON for logistics phone');
+} elseif ($incomingPhoneNumberId === $SENDRA_LOGISTICS_PHONE_ID && !$useAptosV2Kernel) {
     $authController = new LogisticsAuthController($db, $whatsappService);
     $messageController = new \App\Controllers\LogisticsMessageController($whatsappService, $authController, $db);
 } else {
@@ -272,10 +285,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             // Meta echo webhooks (our outbound messages) — never treat as user commands
             if (isset($value['message_echoes']) && is_array($value['message_echoes'])) {
+                $echoFrom = $value['message_echoes'][0]['from'] ?? '';
+                error_log(
+                    'WEBHOOK: skipped message_echoes phone_id=' . $incomingPhoneNumberId
+                    . ' from=' . $echoFrom
+                    . ' count=' . count($value['message_echoes'])
+                );
                 continue;
             }
 
             if (!isset($value['messages'])) {
+                $fields = isset($change['field']) ? (string) $change['field'] : '';
+                error_log(
+                    'WEBHOOK: no messages in change field=' . $fields
+                    . ' phone_id=' . $incomingPhoneNumberId
+                    . ' keys=' . implode(',', array_keys($value))
+                );
                 continue;
             }
 
@@ -291,22 +316,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 if (in_array($incomingPhoneNumberId, [$SENDRA_APTOS_PHONE_ID, $SENDRA_LOGISTICS_PHONE_ID], true)) {
+                    // Must touch inbound before any reply — WhatsAppService blocks sends outside the window.
+                    // ChatFiber also needs this (otherwise WA_WINDOW_BLOCK last_inbound=never).
                     \AptosV2\Support\WhatsAppBotResolver::touchLastInbound(
                         $db,
                         (string) $from,
                         $incomingPhoneNumberId
                     );
-                    try {
-                        (new PendingWhatsAppNoticeService($db))->flush((string) $from, $whatsappService);
-                    } catch (\Throwable $e) {
-                        error_log('WEBHOOK: notice flush failed: ' . $e->getMessage());
+                    if (!$useFiberHackathon) {
+                        try {
+                            (new PendingWhatsAppNoticeService($db))->flush((string) $from, $whatsappService);
+                        } catch (\Throwable $e) {
+                            error_log('WEBHOOK: notice flush failed: ' . $e->getMessage());
+                        }
                     }
                 }
 
                 // Determine message payload
                 if (isset($msg['text']['body'])) {
                     $rawBody = trim((string) $msg['text']['body']);
-                    $messagePayload = strtolower($rawBody);
+                    // ChatFiber needs original casing for Fiber invoices (usually fibt… lowercase anyway).
+                    $messagePayload = $useFiberHackathon ? $rawBody : strtolower($rawBody);
                     error_log('WEBHOOK: inbound from=' . $from . ' body=' . substr($rawBody, 0, 80));
                     if (WhatsAppInboundFilter::isOutboundEchoMessage($msg, $messagePayload)) {
                         error_log('WEBHOOK: ignored outbound echo from=' . $from . ' body=' . substr($rawBody, 0, 80));
@@ -345,11 +375,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $messagePayload = '';
                 }
 
-                $userInfo   = $whatsappService->extractUserInfo($data);
+                $userInfo    = $whatsappService->extractUserInfo($data);
+                $displayName = $userInfo['username'] ?? 'there';
+
+                if ($useFiberHackathon) {
+                    $messageController->handleIncomingMessage($from, $messagePayload, null, $displayName, $inboundWamid);
+                    continue;
+                }
+
                 $userResult = $authController->getUser($from);
                 $user       = $userResult['user'] ?? null;
-
-                $displayName = $userInfo['username'] ?? 'there';
 
                 $messageController->handleIncomingMessage($from, $messagePayload, $user, $displayName, $inboundWamid);
             }

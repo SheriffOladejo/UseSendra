@@ -22,9 +22,11 @@ use AptosV2\Support\ArcWalletService;
 use AptosV2\Support\StellarAddress;
 use AptosV2\Support\StellarMemo;
 use AptosV2\Support\CustodialMigration;
+use AptosV2\Support\SendBalanceGuard;
 use AptosV2\Support\V2PinConfirmUrls;
 use AptosV2\Support\VoucherCreationService;
 use AptosV2\Support\WalletChoice;
+use App\Services\StellarMemoHopRouter;
 
 final class ExecutionService
 {
@@ -122,8 +124,15 @@ final class ExecutionService
             && !$stellarLike
             && strlen($lookupPhone) >= 7 && strlen($lookupPhone) <= 15;
 
+        $canSwitchChain = false;
+        $switchRecipient = '';
+        $recipientUserRow = null;
+
         if ($looksLikePhone) {
             $recipientUser = $this->users->findByPhone($lookupPhone);
+            $canSwitchChain = true;
+            $switchRecipient = $lookupPhone;
+            $recipientUserRow = is_array($recipientUser) ? $recipientUser : null;
 
             if ($chain === WalletChoice::ARC) {
                 $recipientRow = is_array($recipientUser) ? $recipientUser : [];
@@ -218,6 +227,25 @@ final class ExecutionService
             return $this->petraRedirect($from, $amount, $currency, $recipient, $recipientName);
         }
 
+        // Block before memo / PIN / passkey when the chosen network cannot cover the amount.
+        // Arc keeps its fee-aware check inside queueForPin.
+        if ($chain !== WalletChoice::ARC) {
+            $blocked = SendBalanceGuard::blockIfInsufficient(
+                $ctx,
+                $this->whatsapp,
+                $user,
+                $amount,
+                $currency,
+                $chain,
+                $canSwitchChain,
+                $switchRecipient,
+                $recipientUserRow
+            );
+            if ($blocked !== null) {
+                return $blocked;
+            }
+        }
+
         if ($chain === WalletChoice::STELLAR && $externalStellarAddress && !$memoPrompted) {
             $shortAddr = substr($recipient, 0, 8) . '...' . substr($recipient, -4);
             $ctx->whatsapp()->sendButtonMessage(
@@ -237,7 +265,20 @@ final class ExecutionService
             ], ['action' => 'send_memo_prompt']);
         }
 
-        return $this->queueForPin($from, $user, $amount, $currency, $recipient, $recipientName, $chain, $stellarMemo);
+        return $this->queueForPin(
+            $ctx,
+            $from,
+            $user,
+            $amount,
+            $currency,
+            $recipient,
+            $recipientName,
+            $chain,
+            $stellarMemo,
+            $canSwitchChain,
+            $switchRecipient,
+            $recipientUserRow
+        );
     }
 
     /**
@@ -255,8 +296,10 @@ final class ExecutionService
     /**
      * @param array<string, mixed> $user
      * @param array{type: string, value: string}|null $stellarMemo
+     * @param array<string, mixed>|null $recipientUserRow
      */
     private function queueForPin(
+        StepContext $ctx,
         string $from,
         array $user,
         string $amount,
@@ -264,7 +307,10 @@ final class ExecutionService
         string $recipient,
         ?string $recipientName,
         string $chain = 'aptos',
-        ?array $stellarMemo = null
+        ?array $stellarMemo = null,
+        bool $canSwitchChain = false,
+        string $switchRecipient = '',
+        ?array $recipientUserRow = null
     ): StepResult {
         if (CustodialMigration::interceptIfNeeded($this->whatsapp, $this->userModel, $this->pendingTx, $from, $user)) {
             return StepResult::complete(['action' => 'migration_required']);
@@ -298,14 +344,48 @@ final class ExecutionService
             $afford = ArcGasFee::assertCanSend($user, $amount, $recipient);
             $arcFeeEstimate = is_array($afford['estimate'] ?? null) ? $afford['estimate'] : null;
             if (empty($afford['ok'])) {
-                $this->whatsapp->sendMessage(
-                    $from,
-                    '⚠️ ' . (string) ($afford['error'] ?? 'Not enough Arc USDC for amount + network fee.')
+                return SendBalanceGuard::notifyArcInsufficient(
+                    $ctx,
+                    $this->whatsapp,
+                    $user,
+                    $amount,
+                    (string) ($afford['error'] ?? 'Not enough Arc USDC for amount + network fee.'),
+                    $canSwitchChain,
+                    $switchRecipient,
+                    $recipientUserRow
                 );
-
-                return StepResult::complete(['action' => 'send_arc_insufficient_for_fee']);
             }
             $arcFeeLine = ArcGasFee::whatsappLine($arcFeeEstimate);
+        }
+
+        $useAptosPasskey = $chain === WalletChoice::APTOS && AptosPasskeyUrls::shouldUsePasskeyForAptos($user);
+        $useArcPasskey = $chain === WalletChoice::ARC && ArcPasskeyUrls::shouldUsePasskeyForArc($user);
+        $useStellarPasskey = $chain === WalletChoice::STELLAR && StellarPasskeyUrls::shouldUsePasskeyForStellar($user);
+
+        // Passkey Soroban cannot carry classic memos → hop via Sendra pool G, then classic pay + memo.
+        $memoHop = false;
+        $pendingRecipient = $recipient;
+        $memoHopMeta = [];
+        if (
+            $useStellarPasskey
+            && $stellarMemo !== null
+            && StellarAddress::isClassic($recipient)
+            && StellarMemoHopRouter::isConfigured()
+        ) {
+            $memoHop = true;
+            $pendingRecipient = StellarMemoHopRouter::poolAddress();
+            $memoHopMeta = [
+                StellarMemoHopRouter::META_FLAG => true,
+                'final_destination' => $recipient,
+            ];
+        } elseif ($useStellarPasskey && $stellarMemo !== null) {
+            $this->whatsapp->sendMessage(
+                $from,
+                "❌ This send needs a *memo*, but the destination isn't a classic Stellar G address "
+                . "(or the memo-hop pool isn't configured).\n\nTry again without a memo, or contact support."
+            );
+
+            return StepResult::complete(['action' => 'send_stellar_passkey_memo_unsupported']);
         }
 
         $pendingId = $this->pendingTx->create([
@@ -313,8 +393,8 @@ final class ExecutionService
             'tx_type' => 'transfer',
             'amount' => $amount,
             'currency' => $currency,
-            'recipient_address' => $recipient,
-            'human_description' => json_encode([
+            'recipient_address' => $pendingRecipient,
+            'human_description' => json_encode(array_merge([
                 'kind' => 'transfer',
                 'aptos_v2' => true,
                 'chain' => $chain,
@@ -327,15 +407,12 @@ final class ExecutionService
                 'arc_fee_estimate_usdc' => $arcFeeEstimate['estimated_usdc'] ?? null,
                 'arc_fee_prefund_usdc' => $arcFeeEstimate['prefund_usdc'] ?? null,
                 'arc_fee_first_send' => !empty($arcFeeEstimate['first_send']),
-            ], JSON_UNESCAPED_UNICODE),
+            ], $memoHopMeta), JSON_UNESCAPED_UNICODE),
             'expires_at' => date('Y-m-d H:i:s', time() + 5 * 60),
         ]);
 
         $this->userModel->setPendingTransaction($from, $pendingId);
 
-        $useAptosPasskey = $chain === WalletChoice::APTOS && AptosPasskeyUrls::shouldUsePasskeyForAptos($user);
-        $useArcPasskey = $chain === WalletChoice::ARC && ArcPasskeyUrls::shouldUsePasskeyForArc($user);
-        $useStellarPasskey = $chain === WalletChoice::STELLAR && StellarPasskeyUrls::shouldUsePasskeyForStellar($user);
         if ($useAptosPasskey || $useArcPasskey || $useStellarPasskey) {
             $url = $useAptosPasskey
                 ? AptosPasskeyUrls::buildConfirmUrl($pendingId, $from, time() + 300)

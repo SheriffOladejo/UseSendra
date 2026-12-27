@@ -5,8 +5,8 @@
  *
  * Disable: SENDRA_STELLAR_POOL_INDEX=0
  *
- * Crontab (every minute, 4× per minute):
- *   * * * * * /var/www/html/coinectra/scripts/run_stellar_pool_index_15s.sh >> /var/log/sendra_stellar_pool_index.log 2>&1
+ * Crontab (every minute):
+ *   * * * * * /var/www/sendra/wallet/scripts/run_stellar_pool_index_15s.sh >> /var/log/sendra_stellar_pool_index.log 2>&1
  */
 
 declare(strict_types=1);
@@ -15,7 +15,8 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 require dirname(__DIR__, 2) . '/config/bootstrap_env.php';
 require dirname(__DIR__, 2) . '/config/Database.php';
 
-$enabled = strtolower(trim((string) ($_ENV['SENDRA_STELLAR_POOL_INDEX'] ?? getenv('SENDRA_STELLAR_POOL_INDEX') ?: '1')));
+$enabledRaw = sendra_env('SENDRA_STELLAR_POOL_INDEX');
+$enabled = strtolower($enabledRaw !== '' ? $enabledRaw : '1');
 if (in_array($enabled, ['0', 'false', 'off', 'no'], true)) {
     echo "SENDRA_STELLAR_POOL_INDEX disabled; exit.\n";
     exit(0);

@@ -142,6 +142,7 @@ final class Kernel
         $container->set('polymarket_order', static fn (ServiceContainer $c): PolymarketOrderService => new PolymarketOrderService(
             $c->get('whatsapp'),
             $c->get('onramp_pending'),
+            $c->get('db'),
         ));
 
         $pinPrompts = $container->get('pin_prompts');

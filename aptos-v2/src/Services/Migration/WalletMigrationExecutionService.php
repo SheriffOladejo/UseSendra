@@ -295,11 +295,16 @@ final class WalletMigrationExecutionService
 
         $transfers = [];
         foreach (['USDC', 'USDT'] as $asset) {
-            $amount = $this->parseAmount((string) ($balances[$asset] ?? '0'));
+            $rawBal = (string) ($balances[$asset] ?? '0');
+            $amount = $this->parseAmount($rawBal);
             if ($amount < self::MIN_TRANSFER) {
                 continue;
             }
-            $amountStr = $this->formatAmount($amount);
+            // Floor to 6dp — never round up past on-chain micros.
+            $amountStr = $this->floorAmountString($rawBal, 6);
+            if ($this->parseAmount($amountStr) < self::MIN_TRANSFER) {
+                continue;
+            }
             $result = $this->transferAptos($from, $key, $to, $amountStr, $asset);
             if (empty($result['success'])) {
                 $remainingStables = $this->parseAmount((string) ($balances['USDC'] ?? '0'))
@@ -381,11 +386,17 @@ final class WalletMigrationExecutionService
 
         $transfers = [];
         foreach (['USDC', 'USDT'] as $asset) {
-            $amount = $this->parseAmount((string) ($balances[$asset] ?? '0'));
+            $rawBal = (string) ($balances[$asset] ?? '0');
+            $amount = $this->parseAmount($rawBal);
             if ($amount < self::MIN_TRANSFER) {
                 continue;
             }
-            $amountStr = $this->formatAmount($amount);
+            // Stellar SAC = 7dp. Floor the balance string — rounding up by 1 stroop
+            // fails simulate with HostError Contract #10 (insufficient balance).
+            $amountStr = $this->floorAmountString($rawBal, 7);
+            if ($this->parseAmount($amountStr) < self::MIN_TRANSFER) {
+                continue;
+            }
             $result = $this->stellarClient->executeGasless([
                 'sender_address' => $from,
                 'encrypted_stellar_private_key' => $key,
@@ -441,29 +452,31 @@ final class WalletMigrationExecutionService
             return ['status' => 'failed', 'error' => 'Could not read Arc balance'];
         }
 
-        $balance = $this->parseAmount((string) ($balances['USDC'] ?? '0'));
+        $rawUsdc = (string) ($balances['USDC'] ?? '0');
+        $balance = $this->parseAmount($rawUsdc);
         if ($balance < self::MIN_TRANSFER) {
             return ['status' => 'skipped', 'transfers' => []];
         }
 
         // Leave network fee on the custodial wallet so the transfer can pay gas.
-        $estimate = ArcGasFee::estimateForUser($user, $to, $this->formatAmount($balance));
+        $balanceStr = $this->floorAmountString($rawUsdc, 6);
+        $estimate = ArcGasFee::estimateForUser($user, $to, $balanceStr);
         $feeStr = ArcGasFee::prefundUsdc($estimate);
         if ($feeStr === null || $feeStr === '') {
             $feeStr = !empty($estimate['wallet_deployed']) ? '0.03' : '0.12';
         }
         $fee = $this->parseAmount($feeStr);
-        $send = $balance - $fee;
+        $send = $this->parseAmount($balanceStr) - $fee;
         if ($send < self::MIN_TRANSFER) {
             return [
                 'status' => 'skipped',
                 'reason' => 'balance_below_fee',
-                'balance' => $this->formatAmount($balance),
-                'fee' => $this->formatAmount($fee),
+                'balance' => $balanceStr,
+                'fee' => $this->floorAmountString((string) $fee, 6),
             ];
         }
 
-        $amountStr = $this->formatAmount($send);
+        $amountStr = $this->floorAmountString((string) $send, 6);
         $result = $this->arcClient->execute([
             'sender_address' => $from,
             'encrypted_arc_private_key' => $key,
@@ -485,7 +498,7 @@ final class WalletMigrationExecutionService
             'transfers' => [[
                 'asset' => 'USDC',
                 'amount' => $amountStr,
-                'fee_reserved' => $this->formatAmount($fee),
+                'fee_reserved' => $this->floorAmountString((string) $fee, 6),
                 'tx_hash' => $result['tx_hash'] ?? null,
             ]],
         ];
@@ -527,10 +540,17 @@ final class WalletMigrationExecutionService
         return (float) $value;
     }
 
+    /** @deprecated Use floorAmountString — kept for dust metadata helpers. */
     private function formatAmount(float $amount): string
     {
-        $s = number_format($amount, 6, '.', '');
+        return $this->floorAmountString((string) $amount, 6);
+    }
 
-        return rtrim(rtrim($s, '0'), '.') ?: '0';
+    /**
+     * Truncate (never round up) so sweep amounts cannot exceed on-chain balance.
+     */
+    private function floorAmountString(string $raw, int $decimals): string
+    {
+        return StellarBalanceService::floorAmountString($raw, $decimals);
     }
 }

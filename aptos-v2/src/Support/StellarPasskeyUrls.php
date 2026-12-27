@@ -29,6 +29,20 @@ final class StellarPasskeyUrls
         return rtrim($base, '/') . '/confirm-stellar-passkey.php?token=' . rawurlencode($token);
     }
 
+    public static function buildUnlockViewUrl(string $pendingId, string $phone, ?int $expiresAt = null): string
+    {
+        $expiresAt ??= time() + 24 * 60 * 60;
+        $base = V2PinConfirmUrls::publicBaseUrl();
+        $token = PinConfirmTokenService::issueStellarX402Unlock($pendingId, $phone, $expiresAt);
+
+        return rtrim($base, '/') . '/confirm-stellar-passkey.php?token=' . rawurlencode($token);
+    }
+
+    public static function buildUnlockOpenUrl(string $pendingId, string $phone, ?int $expiresAt = null): string
+    {
+        return self::buildUnlockViewUrl($pendingId, $phone, $expiresAt) . '&open=1';
+    }
+
     /**
      * @param array<string, mixed> $user
      */

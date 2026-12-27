@@ -106,7 +106,7 @@ final class AgentWaFeeRouter
             'sender_address' => $escrow,
             'encrypted_stellar_private_key' => self::escrowKey(),
             'recipient' => StellarAddress::normalize($finalDest),
-            'amount' => number_format((float) $net, 2, '.', ''),
+            'amount' => AgentAmount::display($net),
             'currency' => $currency !== '' ? $currency : 'USDC',
         ]);
 

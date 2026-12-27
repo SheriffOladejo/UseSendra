@@ -2,7 +2,7 @@
 /**
  * Browser → stellar-service fee sponsorship for OpenZeppelin passkey txs.
  *
- * Requires a valid stellar_passkey / stellar_passkey_confirm token so the
+ * Requires a valid stellar/unified passkey setup or confirm token so the
  * operator G cannot be used as an open faucet from the public internet.
  *
  * smart-account-kit RelayerClient POSTs {func,auth} or {xdr} here.
@@ -14,7 +14,6 @@ require __DIR__ . '/config/bootstrap_env.php';
 require __DIR__ . '/config/Database.php';
 
 use App\Services\PinConfirmTokenService;
-use AptosV2\Persistence\PendingTransactionRepository;
 
 header('Content-Type: application/json; charset=UTF-8');
 header('Cache-Control: no-store');
@@ -39,6 +38,8 @@ if ($claims === null || !in_array($mode, [
     PinConfirmTokenService::MODE_STELLAR_PASSKEY,
     PinConfirmTokenService::MODE_STELLAR_PASSKEY_CONFIRM,
     PinConfirmTokenService::MODE_UNIFIED_PASSKEY,
+    // Custodial→passkey migrate CTA issues this mode; same Stellar deploy sponsorship path.
+    PinConfirmTokenService::MODE_UNIFIED_PASSKEY_MIGRATE,
 ], true)) {
     http_response_code(401);
     echo json_encode(['success' => false, 'error' => 'Invalid or expired passkey session']);
@@ -69,28 +70,8 @@ if (!$hasXdr && !$hasFuncAuth) {
     exit;
 }
 
-// Attach optional Stellar memo from the pending send (passkey confirm token).
-if ($hasFuncAuth && $mode === PinConfirmTokenService::MODE_STELLAR_PASSKEY_CONFIRM) {
-    $pendingId = trim((string) ($claims['pending_id'] ?? $claims['pid'] ?? ''));
-    if ($pendingId !== '') {
-        try {
-            $db = Database::getConnection();
-            $pendingTx = new PendingTransactionRepository($db);
-            $pending = $pendingTx->findById($pendingId);
-            if (is_array($pending)) {
-                $meta = $pendingTx->decodeMeta($pending);
-                $memo = is_array($meta['stellar_memo'] ?? null) ? $meta['stellar_memo'] : null;
-                if (is_array($memo) && isset($memo['type'], $memo['value']) && (string) $memo['value'] !== '') {
-                    $decoded['memo_type'] = (string) $memo['type'];
-                    $decoded['memo'] = (string) $memo['value'];
-                    $raw = json_encode($decoded, JSON_UNESCAPED_UNICODE) ?: $raw;
-                }
-            }
-        } catch (Throwable $e) {
-            error_log('stellar-passkey-relayer memo lookup: ' . $e->getMessage());
-        }
-    }
-}
+// Memo-required passkey sends use StellarMemoHopRouter (C→pool G, then classic G→dest+memo).
+// Do not attach a classic memo on this Soroban leg — stellar-core rejects it.
 
 // Product path: mainnet stellar-service. Spike testnet still uses :3015 directly.
 $network = strtoupper(trim((string) (

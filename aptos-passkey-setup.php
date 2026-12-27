@@ -199,7 +199,15 @@ $pageConfig = array_merge($kitCfg, [
         .err { color:var(--danger); font-size:.9rem; margin-top:12px; display:none; white-space:pre-wrap; }
         .ok { color:var(--brand-dark); font-size:.95rem; margin-top:12px; display:none; }
         .hint { font-size:.82rem; color:var(--muted); margin-top:12px; }
-        .status { font-size:.85rem; color:var(--muted); min-height:1.2em; margin-top:10px; }
+        .status-wrap { margin-top:14px; }
+        .status-wrap[hidden] { display:none !important; }
+        .progress { height:6px; background:#e8eef0; border-radius:999px; overflow:hidden; margin:0 0 10px; }
+        .progress[hidden] { display:none !important; }
+        .progress-bar { height:100%; width:0%; background:linear-gradient(90deg,var(--brand),var(--accent)); border-radius:999px; transition:width .35s ease; }
+        .progress.indeterminate .progress-bar { width:42%; transition:none; animation:sendra-progress-slide 1.15s ease-in-out infinite; }
+        .progress.done .progress-bar { width:100%; }
+        @keyframes sendra-progress-slide { 0% { transform:translateX(-120%); } 100% { transform:translateX(260%); } }
+        .status { font-size:.85rem; color:var(--muted); min-height:1.2em; }
     </style>
 </head>
 <body>
@@ -225,7 +233,12 @@ $pageConfig = array_merge($kitCfg, [
             <div class="mono"><?= h($custodial) ?></div>
         <?php endif; ?>
         <button class="btn" id="create-btn" type="button">Create Aptos passkey</button>
-        <div class="status" id="status"></div>
+        <div class="status-wrap" id="status-wrap" hidden>
+          <div class="progress indeterminate" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Setup progress" hidden>
+            <div class="progress-bar" id="progress-bar"></div>
+          </div>
+          <div class="status" id="status" aria-live="polite"></div>
+        </div>
         <div class="err" id="err"></div>
         <div class="ok" id="ok"></div>
         <div class="mono" id="new-addr" style="display:none;margin-top:12px"></div>
@@ -238,14 +251,35 @@ $pageConfig = array_merge($kitCfg, [
 import '/aptos-passkey/setup.js';
 
 const cfg = <?= json_encode($pageConfig, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+const statusWrap = document.getElementById('status-wrap');
 const statusEl = document.getElementById('status');
+const progressEl = document.getElementById('progress');
+const progressBar = document.getElementById('progress-bar');
 const errEl = document.getElementById('err');
 const okEl = document.getElementById('ok');
 const btn = document.getElementById('create-btn');
 const addrEl = document.getElementById('new-addr');
 const waBtn = document.getElementById('wa-btn');
 
-function setStatus(msg) { statusEl.textContent = msg || ''; }
+function setStatus(msg) {
+  const m = msg || '';
+  statusEl.textContent = m;
+  if (!m) {
+    if (statusWrap) statusWrap.hidden = true;
+    return;
+  }
+  if (statusWrap) statusWrap.hidden = false;
+  if (!progressEl || !progressBar) return;
+  progressEl.hidden = false;
+  if (/saving/i.test(m)) {
+    progressEl.classList.remove('indeterminate', 'done');
+    progressBar.style.width = '70%';
+  } else {
+    progressEl.classList.add('indeterminate');
+    progressEl.classList.remove('done');
+    progressBar.style.width = '42%';
+  }
+}
 function setErr(msg) { errEl.style.display = msg ? 'block' : 'none'; errEl.textContent = msg || ''; }
 function setOk(msg) { okEl.style.display = msg ? 'block' : 'none'; okEl.textContent = msg || ''; }
 
